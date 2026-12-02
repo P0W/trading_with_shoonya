@@ -26,6 +26,8 @@ pub struct ShoonyaEndpoints {
     pub spot_token: String,
     pub quote_pace: Duration,
     pub rate_limit_backoff: Duration,
+    pub quote_mismatch_retries: u8,
+    pub quote_batch_timeout: Duration,
 }
 
 impl Default for ShoonyaEndpoints {
@@ -36,6 +38,8 @@ impl Default for ShoonyaEndpoints {
             spot_token: "26000".to_owned(),
             quote_pace: Duration::from_millis(25),
             rate_limit_backoff: Duration::from_millis(250),
+            quote_mismatch_retries: 6,
+            quote_batch_timeout: Duration::from_secs(90),
         }
     }
 }
@@ -294,35 +298,51 @@ impl ShoonyaBroker {
     }
 
     fn fetch_quote(&mut self, exchange: &str, token: &str) -> Result<MarketQuote, BrokerError> {
-        let exch = exchange.to_owned();
-        let tok = token.to_owned();
-        let value = self.post_api(
-            "GetQuotes",
-            |uid, _| json!({ "uid": uid, "exch": exch, "token": tok }),
-            true,
-        )?;
-        if value.get("stat").and_then(Value::as_str) != Some("Ok") {
-            return Err(BrokerError::Rejected {
-                stage: "GetQuotes",
-                category: classify_rejection(not_ok_emsg(&value).as_deref().unwrap_or("")),
-            });
+        let mut mismatch_retries = 0_u8;
+        loop {
+            let exch = exchange.to_owned();
+            let tok = token.to_owned();
+            let value = self.post_api(
+                "GetQuotes",
+                |uid, _| json!({ "uid": uid, "exch": exch, "token": tok }),
+                true,
+            )?;
+            if value.get("stat").and_then(Value::as_str) != Some("Ok") {
+                return Err(BrokerError::Rejected {
+                    stage: "GetQuotes",
+                    category: classify_rejection(not_ok_emsg(&value).as_deref().unwrap_or("")),
+                });
+            }
+            let got_exch = value.get("exch").and_then(Value::as_str);
+            let got_tok = value.get("token").and_then(Value::as_str);
+            if got_exch != Some(exchange) || got_tok != Some(token) {
+                // Shoonya's GetQuotes backend intermittently returns a different instrument's
+                // live quote (e.g. NSE/26000 for an NFO request). Retry boundedly before failing
+                // closed; never retry schema errors (missing/non-string identity fields).
+                if got_exch.is_some()
+                    && got_tok.is_some()
+                    && mismatch_retries < self.endpoints.quote_mismatch_retries
+                {
+                    mismatch_retries += 1;
+                    if !self.endpoints.quote_pace.is_zero() {
+                        std::thread::sleep(self.endpoints.quote_pace);
+                    }
+                    continue;
+                }
+                let field_status = |field: &str, expected: &str| match value.get(field) {
+                    None | Some(Value::Null) => "missing",
+                    Some(Value::String(actual)) if actual == expected => "matches",
+                    Some(Value::String(_)) => "different",
+                    Some(_) => "not a string",
+                };
+                return Err(BrokerError::InvalidResponse(format!(
+                    "Shoonya GetQuotes response did not match requested instrument (exchange: {}; token: {}).",
+                    field_status("exch", exchange),
+                    field_status("token", token)
+                )));
+            }
+            return parse_market_quote(&value);
         }
-        if value.get("exch").and_then(Value::as_str) != Some(exchange)
-            || value.get("token").and_then(Value::as_str) != Some(token)
-        {
-            let field_status = |field: &str, expected: &str| match value.get(field) {
-                None | Some(Value::Null) => "missing",
-                Some(Value::String(actual)) if actual == expected => "matches",
-                Some(Value::String(_)) => "different",
-                Some(_) => "not a string",
-            };
-            return Err(BrokerError::InvalidResponse(format!(
-                "Shoonya GetQuotes response did not match requested instrument (exchange: {}; token: {}).",
-                field_status("exch", exchange),
-                field_status("token", token)
-            )));
-        }
-        parse_market_quote(&value)
     }
 
     fn load_master(
@@ -415,12 +435,13 @@ impl Broker for ShoonyaBroker {
     ) -> Result<Vec<(OptionContract, MarketQuote)>, BrokerError> {
         let mut results = Vec::with_capacity(contracts.len());
         let pace = self.endpoints.quote_pace;
-        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        let deadline = std::time::Instant::now() + self.endpoints.quote_batch_timeout;
         for (idx, contract) in contracts.iter().enumerate() {
             if std::time::Instant::now() > deadline {
-                return Err(BrokerError::Transport(
-                    "Shoonya GetQuotes batch exceeded 30s deadline.".to_owned(),
-                ));
+                return Err(BrokerError::Transport(format!(
+                    "Shoonya GetQuotes batch exceeded {}s deadline.",
+                    self.endpoints.quote_batch_timeout.as_secs()
+                )));
             }
             if idx > 0 && !pace.is_zero() {
                 std::thread::sleep(pace);
@@ -934,7 +955,7 @@ fn not_ok_emsg(value: &Value) -> Option<String> {
 fn is_no_data(value: &Value) -> bool {
     not_ok_emsg(value).is_some_and(|emsg| {
         let lower = emsg.trim().to_ascii_lowercase();
-        lower == "no data" || lower.starts_with("no data") || lower.contains(": no data")
+        lower.contains("no data") || lower.contains("no record")
     })
 }
 
@@ -1113,6 +1134,8 @@ mod tests {
             test_agent(),
             ShoonyaEndpoints {
                 api_base: base,
+                quote_pace: Duration::ZERO,
+                quote_mismatch_retries: 0,
                 ..ShoonyaEndpoints::default()
             },
             Some(AuthenticatedSession {
@@ -1131,6 +1154,71 @@ mod tests {
             assert!(err.contains(expected), "{err}");
             assert!(!err.contains("private-value"));
         }
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn no_data_variants_return_empty_books_and_quote_mismatch_retries_boundedly() {
+        let responses = vec![
+            (
+                200,
+                br#"{"stat":"Not_Ok","emsg":"Error Occurred : 5 \"no data\""}"#.to_vec(),
+            ),
+            (
+                200,
+                br#"{"stat":"Not_Ok","emsg":"No Record Found"}"#.to_vec(),
+            ),
+            // Two mismatched NSE/26000 responses followed by matching NFO/101 -> succeeds
+            (
+                200,
+                br#"{"stat":"Ok","exch":"NSE","token":"26000","lp":"25600.00"}"#.to_vec(),
+            ),
+            (
+                200,
+                br#"{"stat":"Ok","exch":"NSE","token":"26000","lp":"25601.00"}"#.to_vec(),
+            ),
+            (
+                200,
+                br#"{"stat":"Ok","exch":"NFO","token":"101","lp":"120.50"}"#.to_vec(),
+            ),
+            // Three consecutive mismatches exhausts quote_mismatch_retries=2 -> fails closed
+            (
+                200,
+                br#"{"stat":"Ok","exch":"NSE","token":"26000","lp":"25600.00"}"#.to_vec(),
+            ),
+            (
+                200,
+                br#"{"stat":"Ok","exch":"NSE","token":"26000","lp":"25600.00"}"#.to_vec(),
+            ),
+            (
+                200,
+                br#"{"stat":"Ok","exch":"NSE","token":"26000","lp":"25600.00"}"#.to_vec(),
+            ),
+        ];
+        let (base, server) = mock_http_sequence(responses);
+        let mut broker = ShoonyaBroker::with_custom_transport(
+            test_agent(),
+            ShoonyaEndpoints {
+                api_base: base,
+                quote_pace: Duration::ZERO,
+                quote_mismatch_retries: 2,
+                ..ShoonyaEndpoints::default()
+            },
+            Some(AuthenticatedSession {
+                user_id: "U1".to_owned(),
+                access_token: Zeroizing::new("token".to_owned()),
+            }),
+            None,
+            None,
+        );
+        assert!(broker.get_positions().unwrap().is_empty());
+        assert!(broker.get_orders().unwrap().is_empty());
+        let q = broker.fetch_quote("NFO", "101").unwrap();
+        assert_eq!(q.ltp_paise, Some(12_050));
+        assert!(matches!(
+            broker.fetch_quote("NFO", "101"),
+            Err(BrokerError::InvalidResponse(_))
+        ));
         server.join().unwrap();
     }
 
@@ -1212,6 +1300,7 @@ mod tests {
             spot_token: "26000".to_owned(),
             quote_pace: Duration::ZERO,
             rate_limit_backoff: Duration::ZERO,
+            ..ShoonyaEndpoints::default()
         };
         let initial = AuthenticatedSession {
             user_id: "USER1".to_owned(),
@@ -1480,6 +1569,7 @@ mod tests {
                 api_base: base,
                 quote_pace: Duration::ZERO,
                 rate_limit_backoff: Duration::ZERO,
+                quote_mismatch_retries: 0,
                 ..ShoonyaEndpoints::default()
             },
             Some(AuthenticatedSession {
@@ -1657,6 +1747,7 @@ mod tests {
                 api_base: base3.clone(),
                 quote_pace: Duration::ZERO,
                 rate_limit_backoff: Duration::from_millis(1),
+                quote_mismatch_retries: 0,
                 ..ShoonyaEndpoints::default()
             },
             Some(AuthenticatedSession {
@@ -1989,6 +2080,7 @@ mod tests {
                 api_base: base_err,
                 quote_pace: Duration::ZERO,
                 rate_limit_backoff: Duration::ZERO,
+                quote_mismatch_retries: 0,
                 ..ShoonyaEndpoints::default()
             },
             Some(AuthenticatedSession {
