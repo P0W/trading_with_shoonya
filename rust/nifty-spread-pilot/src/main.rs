@@ -18,7 +18,7 @@ const USAGE: &str = "\
 Usage: nifty-spread-pilot [COMMAND]
 
 Commands:
-  --status              Audit live margin, open positions/orders, Black-76 Greeks & OCO triggers (read-only)
+  --status [--paper]    Audit live (or durable --paper) margin, positions, Black-76 Greeks & OCO triggers (read-only)
   --scan                Scan live NIFTY option chain & rank CORE_INCOME / HIGH_POP_1SD spreads (read-only)
   --once [--live|--paper] Run one complete reconciliation + guardian/entry cycle and exit
   --live                Run continuous live NIFTY spread guardian & execution loop
@@ -34,7 +34,7 @@ enum CliAction {
     LoginCheck,
     CheckConnection,
     ContractsCheck,
-    Status,
+    Status(ExecutionMode),
     Scan,
     Once(Option<ExecutionMode>),
     Loop(Option<ExecutionMode>),
@@ -59,7 +59,10 @@ fn parse_cli(args: &[OsString]) -> Result<CliAction, String> {
         ["--login-check"] => Ok(CliAction::LoginCheck),
         ["--check-connection" | "--connection-check"] => Ok(CliAction::CheckConnection),
         ["--contracts-check"] => Ok(CliAction::ContractsCheck),
-        ["--status"] => Ok(CliAction::Status),
+        ["--status"] => Ok(CliAction::Status(ExecutionMode::Live)),
+        ["--status", "--paper"] | ["--paper", "--status"] => {
+            Ok(CliAction::Status(ExecutionMode::Paper))
+        }
         ["--scan"] => Ok(CliAction::Scan),
         ["--once"] => Ok(CliAction::Once(None)),
         ["--once", "--live"] | ["--live", "--once"] => {
@@ -101,8 +104,8 @@ fn run_with_args(args: &[OsString], directory: PathBuf) -> Result<(), String> {
         CliAction::LoginCheck => check_connection_with(directory, oauth::login_and_check),
         CliAction::CheckConnection => check_connection(directory),
         CliAction::ContractsCheck => check_contracts(directory),
-        CliAction::Status => run_readonly(directory, false),
-        CliAction::Scan => run_readonly(directory, true),
+        CliAction::Status(mode) => run_readonly(directory, false, mode),
+        CliAction::Scan => run_readonly(directory, true, ExecutionMode::Live),
         CliAction::Once(mode_override) => run_trading(directory, mode_override, true),
         CliAction::Loop(mode_override) => run_trading(directory, mode_override, false),
     }
@@ -144,18 +147,35 @@ fn build_shoonya(cfg: &PilotConfig) -> ShoonyaBroker {
     )
 }
 
-fn run_readonly(directory: PathBuf, is_scan: bool) -> Result<(), String> {
+fn build_paper_broker(
+    cfg: &PilotConfig,
+    read_only: bool,
+) -> Result<PaperBroker<ShoonyaBroker>, String> {
+    let cap_paise = nifty_spread_pilot::broker::rupees_to_paise(cfg.paper_capital_rs)
+        .filter(|&p| p > 0)
+        .ok_or("NIFTY_PAPER_CAPITAL_RUPEES must be a positive finite amount.")?;
+    let state_path = cfg.audit_dir.join("nifty-spread-pilot.paper-state.json");
+    if read_only {
+        PaperBroker::read_only_with_capital_and_state(build_shoonya(cfg), cap_paise, &state_path)
+    } else {
+        PaperBroker::with_capital_and_state(build_shoonya(cfg), cap_paise, state_path)
+    }
+}
+
+fn run_readonly(directory: PathBuf, is_scan: bool, status_mode: ExecutionMode) -> Result<(), String> {
     let mut audit = open_audit(&directory)?;
     audit
         .record(AuditEvent::Startup)
         .map_err(|e| format!("Cannot write audit log: {e}"))?;
     let cfg = load_audited_config(&mut audit, Some(ExecutionMode::Paper))?;
-    let mut engine = PilotEngine::new(build_shoonya(&cfg), cfg);
     let now_ist = market::ist_now()?;
     let output = if is_scan {
-        engine.run_scan(&mut audit, now_ist)?
+        PilotEngine::new(build_shoonya(&cfg), cfg).run_scan(&mut audit, now_ist)?
+    } else if status_mode == ExecutionMode::Paper {
+        let paper = build_paper_broker(&cfg, true)?;
+        PilotEngine::new(paper, cfg).run_status(&mut audit, now_ist)?
     } else {
-        engine.run_status(&mut audit, now_ist)?
+        PilotEngine::new(build_shoonya(&cfg), cfg).run_status(&mut audit, now_ist)?
     };
     print!("{output}");
     Ok(())
@@ -171,7 +191,6 @@ fn run_trading(
         .record(AuditEvent::Startup)
         .map_err(|e| format!("Cannot write audit log: {e}"))?;
     let cfg = load_audited_config(&mut audit, mode_override)?;
-    let broker = build_shoonya(&cfg);
 
     if once {
         audit
@@ -183,18 +202,22 @@ fn run_trading(
         let _lock = ProcessLock::acquire(&cfg.audit_dir)?;
         let now_ist = market::ist_now()?;
         let summary = match cfg.mode {
-            ExecutionMode::Live => PilotEngine::new(broker, cfg).run_cycle(&mut audit, now_ist)?,
+            ExecutionMode::Live => {
+                PilotEngine::new(build_shoonya(&cfg), cfg).run_cycle(&mut audit, now_ist)?
+            }
             ExecutionMode::Paper => {
-                PilotEngine::new(PaperBroker::new(broker), cfg).run_cycle(&mut audit, now_ist)?
+                let paper = build_paper_broker(&cfg, false)?;
+                PilotEngine::new(paper, cfg).run_cycle(&mut audit, now_ist)?
             }
         };
         println!("{summary}");
         Ok(())
     } else {
         match cfg.mode {
-            ExecutionMode::Live => PilotEngine::new(broker, cfg).run_loop(&mut audit),
+            ExecutionMode::Live => PilotEngine::new(build_shoonya(&cfg), cfg).run_loop(&mut audit),
             ExecutionMode::Paper => {
-                PilotEngine::new(PaperBroker::new(broker), cfg).run_loop(&mut audit)
+                let paper = build_paper_broker(&cfg, false)?;
+                PilotEngine::new(paper, cfg).run_loop(&mut audit)
             }
         }
     }
@@ -307,7 +330,18 @@ mod tests {
             parse_cli(&os(&["--contracts-check"])),
             Ok(CliAction::ContractsCheck)
         );
-        assert_eq!(parse_cli(&os(&["--status"])), Ok(CliAction::Status));
+        assert_eq!(
+            parse_cli(&os(&["--status"])),
+            Ok(CliAction::Status(ExecutionMode::Live))
+        );
+        assert_eq!(
+            parse_cli(&os(&["--status", "--paper"])),
+            Ok(CliAction::Status(ExecutionMode::Paper))
+        );
+        assert_eq!(
+            parse_cli(&os(&["--paper", "--status"])),
+            Ok(CliAction::Status(ExecutionMode::Paper))
+        );
         assert_eq!(parse_cli(&os(&["--scan"])), Ok(CliAction::Scan));
         assert_eq!(parse_cli(&os(&["--once"])), Ok(CliAction::Once(None)));
         assert_eq!(

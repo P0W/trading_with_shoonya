@@ -8,10 +8,17 @@
 
 use std::collections::HashMap;
 use std::fmt;
+use std::fs::{File, OpenOptions};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
 
+use serde_json::{Value, json};
 use time::{Date, OffsetDateTime};
 
 use crate::{OptionKind, Quote};
+
+const MAX_PAPER_STATE_BYTES: u64 = 1024 * 1024;
+const PAPER_STATE_VERSION: u64 = 1;
 
 pub fn paise_to_rupees(paise: i64) -> f64 {
     paise as f64 / 100.0
@@ -464,6 +471,9 @@ pub struct PaperBroker<B> {
     next_id: u64,
     seed_from_live: bool,
     positions_seeded: bool,
+    virtual_capital_paise: Option<i64>,
+    state_path: Option<PathBuf>,
+    read_only: bool,
     orders: Vec<BrokerOrder>,
     positions: HashMap<String, BrokerPosition>,
     latest_quotes: HashMap<String, (OptionContract, MarketQuote)>,
@@ -477,10 +487,68 @@ impl<B: Broker> PaperBroker<B> {
             next_id: 1,
             seed_from_live: false,
             positions_seeded: true,
+            virtual_capital_paise: None,
+            state_path: None,
+            read_only: false,
             orders: Vec::new(),
             positions: HashMap::new(),
             latest_quotes: HashMap::new(),
         }
+    }
+
+    /// Paper broker with virtual capital (runs with Rs 0 live broker cash) and
+    /// crash-resilient atomic JSON state persistence on disk.
+    ///
+    /// Fails closed if `state_path` already exists and is corrupted/unreadable so
+    /// an open paper spread is never silently forgotten after a crash or reboot.
+    pub fn with_capital_and_state(
+        inner: B,
+        virtual_capital_paise: i64,
+        state_path: PathBuf,
+    ) -> Result<Self, String> {
+        if virtual_capital_paise <= 0 {
+            return Err("Paper virtual capital must be positive.".to_owned());
+        }
+        let mut broker = Self {
+            inner,
+            next_id: 1,
+            seed_from_live: false,
+            positions_seeded: true,
+            virtual_capital_paise: Some(virtual_capital_paise),
+            state_path: Some(state_path.clone()),
+            read_only: false,
+            orders: Vec::new(),
+            positions: HashMap::new(),
+            latest_quotes: HashMap::new(),
+        };
+        broker.load_state(&state_path)?;
+        Ok(broker)
+    }
+
+    /// Read-only view of a persisted paper ledger (used by `--status --paper`):
+    /// never fills resting orders, never mutates positions, and never writes to disk.
+    pub fn read_only_with_capital_and_state(
+        inner: B,
+        virtual_capital_paise: i64,
+        state_path: &Path,
+    ) -> Result<Self, String> {
+        if virtual_capital_paise <= 0 {
+            return Err("Paper virtual capital must be positive.".to_owned());
+        }
+        let mut broker = Self {
+            inner,
+            next_id: 1,
+            seed_from_live: false,
+            positions_seeded: true,
+            virtual_capital_paise: Some(virtual_capital_paise),
+            state_path: None,
+            read_only: true,
+            orders: Vec::new(),
+            positions: HashMap::new(),
+            latest_quotes: HashMap::new(),
+        };
+        broker.load_state(state_path)?;
+        Ok(broker)
     }
 
     /// Paper broker seeded once from `inner.get_positions()` on first position query/fill,
@@ -491,6 +559,9 @@ impl<B: Broker> PaperBroker<B> {
             next_id: 1,
             seed_from_live: true,
             positions_seeded: false,
+            virtual_capital_paise: None,
+            state_path: None,
+            read_only: false,
             orders: Vec::new(),
             positions: HashMap::new(),
             latest_quotes: HashMap::new(),
@@ -499,6 +570,195 @@ impl<B: Broker> PaperBroker<B> {
 
     pub fn into_inner(self) -> B {
         self.inner
+    }
+
+    fn load_state(&mut self, path: &Path) -> Result<(), String> {
+        let file = match File::open(path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => {
+                return Err(format!(
+                    "Cannot open paper ledger {}: {e}",
+                    path.display()
+                ));
+            }
+        };
+        let mut raw = Vec::new();
+        file.take(MAX_PAPER_STATE_BYTES + 1)
+            .read_to_end(&mut raw)
+            .map_err(|e| format!("Cannot read paper ledger {}: {e}", path.display()))?;
+        if raw.len() as u64 > MAX_PAPER_STATE_BYTES {
+            return Err(format!(
+                "Paper ledger {} exceeds {MAX_PAPER_STATE_BYTES} byte limit.",
+                path.display()
+            ));
+        }
+        let val: Value = serde_json::from_slice(&raw)
+            .map_err(|e| format!("Corrupted paper ledger {}: {e}", path.display()))?;
+        let obj = val
+            .as_object()
+            .ok_or_else(|| format!("Paper ledger {} must be a JSON object.", path.display()))?;
+        let version = obj
+            .get("version")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| format!("Paper ledger {} missing version.", path.display()))?;
+        if version != PAPER_STATE_VERSION {
+            return Err(format!(
+                "Unsupported paper ledger version {version} in {}.",
+                path.display()
+            ));
+        }
+        let next_id = obj
+            .get("next_id")
+            .and_then(Value::as_u64)
+            .filter(|&id| id >= 1)
+            .ok_or_else(|| format!("Paper ledger {} has invalid next_id.", path.display()))?;
+        let raw_positions = obj
+            .get("positions")
+            .and_then(Value::as_array)
+            .ok_or_else(|| format!("Paper ledger {} missing positions array.", path.display()))?;
+        let raw_orders = obj
+            .get("orders")
+            .and_then(Value::as_array)
+            .ok_or_else(|| format!("Paper ledger {} missing orders array.", path.display()))?;
+
+        let mut positions = HashMap::with_capacity(raw_positions.len());
+        for entry in raw_positions {
+            let pos = paper_position_from_json(entry)?;
+            if positions
+                .insert(pos.trading_symbol.clone(), pos)
+                .is_some()
+            {
+                return Err(format!(
+                    "Corrupted paper ledger {}: duplicate position symbol.",
+                    path.display()
+                ));
+            }
+        }
+        let mut orders = Vec::with_capacity(raw_orders.len());
+        let mut seen_order_ids = std::collections::HashSet::with_capacity(raw_orders.len());
+        let mut max_paper_num: u64 = 0;
+        for entry in raw_orders {
+            let ord = paper_order_from_json(entry)?;
+            if !seen_order_ids.insert(ord.order_id.clone()) {
+                return Err(format!(
+                    "Corrupted paper ledger {}: duplicate order_id '{}'.",
+                    path.display(),
+                    ord.order_id
+                ));
+            }
+            if let Some(num_str) = ord.order_id.strip_prefix("PAPER-")
+                && let Ok(num) = num_str.parse::<u64>()
+            {
+                max_paper_num = max_paper_num.max(num);
+            }
+            orders.push(ord);
+        }
+        if next_id <= max_paper_num {
+            return Err(format!(
+                "Corrupted paper ledger {}: next_id ({next_id}) must exceed max existing PAPER-* id ({max_paper_num}).",
+                path.display()
+            ));
+        }
+
+        self.next_id = next_id;
+        self.positions = positions;
+        self.orders = orders;
+        Ok(())
+    }
+
+    fn persist_snapshot(
+        &self,
+        next_id: u64,
+        positions: &HashMap<String, BrokerPosition>,
+        orders: &[BrokerOrder],
+    ) -> Result<(), BrokerError> {
+        let Some(ref path) = self.state_path else {
+            return Ok(());
+        };
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+            && let Err(e) = std::fs::create_dir_all(parent)
+        {
+            return Err(BrokerError::Transport(format!(
+                "PaperState: cannot create state directory: {e}"
+            )));
+        }
+        let mut pos_list: Vec<&BrokerPosition> = positions.values().collect();
+        pos_list.sort_by(|a, b| a.trading_symbol.cmp(&b.trading_symbol));
+        let payload = json!({
+            "version": PAPER_STATE_VERSION,
+            "next_id": next_id,
+            "positions": pos_list.into_iter().map(paper_position_to_json).collect::<Vec<_>>(),
+            "orders": orders.iter().map(paper_order_to_json).collect::<Vec<_>>(),
+        });
+        let parent = path.parent().unwrap_or_else(|| Path::new("."));
+        let tmp = parent.join(format!(
+            "nifty-spread-pilot.paper-state.{}.tmp",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let mut opts = OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let write_result = (|| -> std::io::Result<()> {
+            let mut file = opts.open(&tmp)?;
+            serde_json::to_writer(&mut file, &payload)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+            file.flush()?;
+            file.sync_all()?;
+            drop(file);
+            std::fs::rename(&tmp, path)?;
+            #[cfg(unix)]
+            {
+                if let Ok(dir) = File::open(parent) {
+                    let _ = dir.sync_all();
+                }
+            }
+            Ok(())
+        })();
+        if let Err(e) = write_result {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(BrokerError::Transport(format!(
+                "PaperState: atomic paper ledger persist failed: {e}"
+            )));
+        }
+        Ok(())
+    }
+
+    fn compute_virtual_limits(&self, initial_capital_paise: i64) -> AccountLimits {
+        let realized_pnl_paise: i64 = self
+            .positions
+            .values()
+            .map(|p| p.realized_pnl_paise)
+            .fold(0i64, |acc, v| acc.saturating_add(v));
+        let mut margin_used_paise: i64 = 0;
+        for pos in self.positions.values() {
+            if pos.net_qty > 0 {
+                if let Some(avg) = pos.buy_avg_paise {
+                    margin_used_paise = margin_used_paise
+                        .saturating_add(avg.saturating_mul(i64::from(pos.net_qty)));
+                }
+            } else if pos.net_qty < 0 {
+                // Conservative virtual span+exposure estimate: Rs 50,000 per 65-unit lot.
+                let short_qty = i128::from(pos.net_qty.unsigned_abs());
+                let est_margin = ((short_qty * 5_000_000) / 65).min(i128::from(i64::MAX)) as i64;
+                margin_used_paise = margin_used_paise.saturating_add(est_margin);
+            }
+        }
+        let cash_paise = initial_capital_paise
+            .saturating_add(realized_pnl_paise)
+            .max(0);
+        AccountLimits {
+            cash_paise,
+            collateral_paise: 0,
+            payin_paise: 0,
+            payout_paise: 0,
+            margin_used_paise,
+        }
     }
 
     fn ensure_seeded(&mut self) -> Result<(), BrokerError> {
@@ -513,9 +773,29 @@ impl<B: Broker> PaperBroker<B> {
         Ok(())
     }
 
+    fn refresh_unrealized_pnl(pos: &mut BrokerPosition) {
+        if pos.net_qty == 0 {
+            pos.unrealized_pnl_paise = 0;
+            return;
+        }
+        let Some(ltp) = pos.ltp_paise else {
+            return;
+        };
+        if pos.net_qty > 0 {
+            if let Some(avg) = pos.buy_avg_paise {
+                pos.unrealized_pnl_paise =
+                    ltp.saturating_sub(avg).saturating_mul(i64::from(pos.net_qty));
+            }
+        } else if let Some(avg) = pos.sell_avg_paise {
+            pos.unrealized_pnl_paise = avg
+                .saturating_sub(ltp)
+                .saturating_mul(i64::from(pos.net_qty.abs()));
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
-    fn apply_fill_fields(
-        &mut self,
+    fn apply_fill_to_positions(
+        positions: &mut HashMap<String, BrokerPosition>,
         exchange: &str,
         token: &str,
         trading_symbol: &str,
@@ -528,8 +808,7 @@ impl<B: Broker> PaperBroker<B> {
             OrderSide::Buy => quantity as i32,
             OrderSide::Sell => -(quantity as i32),
         };
-        let entry = self
-            .positions
+        let entry = positions
             .entry(trading_symbol.to_owned())
             .or_insert_with(|| BrokerPosition {
                 exchange: exchange.to_owned(),
@@ -544,6 +823,11 @@ impl<B: Broker> PaperBroker<B> {
                 unrealized_pnl_paise: 0,
             });
         let old_qty = entry.net_qty;
+        if old_qty == 0 {
+            entry.exchange = exchange.to_owned();
+            entry.token = token.to_owned();
+            entry.product = product;
+        }
         let new_qty = old_qty + signed_qty;
         entry.ltp_paise = Some(fill_price_paise);
 
@@ -591,6 +875,7 @@ impl<B: Broker> PaperBroker<B> {
             }
         }
         entry.net_qty = new_qty;
+        Self::refresh_unrealized_pnl(entry);
     }
 
     fn evaluate_fill(
@@ -672,15 +957,21 @@ impl<B: Broker> Broker for PaperBroker<B> {
         contracts: &[OptionContract],
     ) -> Result<Vec<(OptionContract, MarketQuote)>, BrokerError> {
         let pairs = self.inner.get_option_quotes(contracts)?;
-        let mut pending_fills = Vec::new();
         for (contract, quote) in &pairs {
             self.latest_quotes
                 .insert(contract.trading_symbol.clone(), (contract.clone(), *quote));
             if let Some(pos) = self.positions.get_mut(&contract.trading_symbol) {
                 pos.ltp_paise = quote.ltp_paise.or(pos.ltp_paise);
+                Self::refresh_unrealized_pnl(pos);
             }
+        }
+        if self.read_only {
+            return Ok(pairs);
+        }
+        let mut pending_fills = Vec::new();
+        for (contract, quote) in &pairs {
             if let Ok(touch) = quote.executable_quote() {
-                for (idx, ord) in self.orders.iter_mut().enumerate() {
+                for (idx, ord) in self.orders.iter().enumerate() {
                     if ord.trading_symbol == contract.trading_symbol
                         && matches!(ord.status, OrderStatus::Open | OrderStatus::TriggerPending)
                         && let Some(fill) = Self::evaluate_fill(
@@ -693,9 +984,6 @@ impl<B: Broker> Broker for PaperBroker<B> {
                     {
                         let rem = ord.requested_qty.saturating_sub(ord.filled_qty);
                         if rem > 0 {
-                            ord.status = OrderStatus::Complete;
-                            ord.filled_qty = ord.requested_qty;
-                            ord.avg_fill_price_paise = Some(fill);
                             pending_fills.push((
                                 idx,
                                 ord.exchange.clone(),
@@ -711,13 +999,36 @@ impl<B: Broker> Broker for PaperBroker<B> {
                 }
             }
         }
-        for (_, exch, tok, sym, side, prod, qty, fill) in pending_fills {
-            self.apply_fill_fields(&exch, &tok, &sym, side, prod, qty, fill);
+        if !pending_fills.is_empty() {
+            let mut next_orders = self.orders.clone();
+            let mut next_positions = self.positions.clone();
+            for (idx, exch, tok, sym, side, prod, qty, fill) in pending_fills {
+                let ord = &mut next_orders[idx];
+                ord.status = OrderStatus::Complete;
+                ord.filled_qty = ord.requested_qty;
+                ord.avg_fill_price_paise = Some(fill);
+                Self::apply_fill_to_positions(
+                    &mut next_positions,
+                    &exch,
+                    &tok,
+                    &sym,
+                    side,
+                    prod,
+                    qty,
+                    fill,
+                );
+            }
+            self.persist_snapshot(self.next_id, &next_positions, &next_orders)?;
+            self.orders = next_orders;
+            self.positions = next_positions;
         }
         Ok(pairs)
     }
 
     fn get_account_limits(&mut self) -> Result<AccountLimits, BrokerError> {
+        if let Some(cap_paise) = self.virtual_capital_paise {
+            return Ok(self.compute_virtual_limits(cap_paise));
+        }
         self.inner.get_account_limits()
     }
 
@@ -731,6 +1042,12 @@ impl<B: Broker> Broker for PaperBroker<B> {
     }
 
     fn place_order(&mut self, request: &OrderRequest) -> Result<OrderPlacement, BrokerError> {
+        if self.read_only {
+            return Err(BrokerError::Rejected {
+                stage: "PlaceOrder",
+                category: "paper broker is read-only",
+            });
+        }
         self.ensure_seeded()?;
         if request.quantity == 0 {
             return Err(BrokerError::Rejected {
@@ -753,7 +1070,7 @@ impl<B: Broker> Broker for PaperBroker<B> {
                 category: "non-executable quote",
             })?;
         let order_id = format!("PAPER-{}", self.next_id);
-        self.next_id += 1;
+        let next_id = self.next_id + 1;
 
         let (limit_paise, trigger_paise) = match request.price_type {
             OrderPriceType::Limit { price_paise } => (Some(price_paise), None),
@@ -765,13 +1082,15 @@ impl<B: Broker> Broker for PaperBroker<B> {
         let fill_price =
             Self::evaluate_fill(request.side, limit_paise, trigger_paise, &quote, touch);
 
+        let mut next_positions = self.positions.clone();
         let (status, filled_qty, avg_fill_price_paise) = if let Some(fill) = fill_price {
             let tok = if request.token.is_empty() {
                 contract.token.as_str()
             } else {
                 request.token.as_str()
             };
-            self.apply_fill_fields(
+            Self::apply_fill_to_positions(
+                &mut next_positions,
                 &request.exchange,
                 tok,
                 &request.trading_symbol,
@@ -789,7 +1108,8 @@ impl<B: Broker> Broker for PaperBroker<B> {
             (OrderStatus::Open, 0, None)
         };
 
-        self.orders.push(BrokerOrder {
+        let mut next_orders = self.orders.clone();
+        next_orders.push(BrokerOrder {
             order_id: order_id.clone(),
             exchange: request.exchange.clone(),
             trading_symbol: request.trading_symbol.clone(),
@@ -803,26 +1123,219 @@ impl<B: Broker> Broker for PaperBroker<B> {
             trigger_price_paise: trigger_paise,
             client_tag: Some(request.client_tag.clone()),
         });
+        self.persist_snapshot(next_id, &next_positions, &next_orders)?;
+        self.next_id = next_id;
+        self.positions = next_positions;
+        self.orders = next_orders;
         Ok(OrderPlacement { order_id })
     }
 
     fn cancel_order(&mut self, order_id: &str) -> Result<(), BrokerError> {
-        let order = self
+        if self.read_only {
+            return Err(BrokerError::Rejected {
+                stage: "CancelOrder",
+                category: "paper broker is read-only",
+            });
+        }
+        let idx = self
             .orders
-            .iter_mut()
-            .find(|o| o.order_id == order_id)
+            .iter()
+            .position(|o| o.order_id == order_id)
             .ok_or(BrokerError::Rejected {
                 stage: "CancelOrder",
                 category: "unknown order id",
             })?;
         if matches!(
-            order.status,
+            self.orders[idx].status,
             OrderStatus::Open | OrderStatus::TriggerPending | OrderStatus::Pending
         ) {
-            order.status = OrderStatus::Canceled;
+            let mut next_orders = self.orders.clone();
+            next_orders[idx].status = OrderStatus::Canceled;
+            self.persist_snapshot(self.next_id, &self.positions, &next_orders)?;
+            self.orders = next_orders;
         }
         Ok(())
     }
+}
+
+fn product_to_str(product: ProductType) -> &'static str {
+    match product {
+        ProductType::Margin => "M",
+        ProductType::Intraday => "I",
+        ProductType::Other => "O",
+    }
+}
+
+fn product_from_str(raw: &str) -> Result<ProductType, String> {
+    match raw {
+        "M" => Ok(ProductType::Margin),
+        "I" => Ok(ProductType::Intraday),
+        "O" => Ok(ProductType::Other),
+        _ => Err(format!("invalid paper ledger product '{raw}'")),
+    }
+}
+
+fn side_to_str(side: OrderSide) -> &'static str {
+    match side {
+        OrderSide::Buy => "BUY",
+        OrderSide::Sell => "SELL",
+    }
+}
+
+fn side_from_str(raw: &str) -> Result<OrderSide, String> {
+    match raw {
+        "BUY" => Ok(OrderSide::Buy),
+        "SELL" => Ok(OrderSide::Sell),
+        _ => Err(format!("invalid paper ledger side '{raw}'")),
+    }
+}
+
+fn order_status_to_str(status: OrderStatus) -> &'static str {
+    match status {
+        OrderStatus::Pending => "PENDING",
+        OrderStatus::Open => "OPEN",
+        OrderStatus::TriggerPending => "TRIGGER_PENDING",
+        OrderStatus::Complete => "COMPLETE",
+        OrderStatus::Canceled => "CANCELED",
+        OrderStatus::Rejected => "REJECTED",
+        OrderStatus::Unknown => "UNKNOWN",
+    }
+}
+
+fn order_status_from_str(raw: &str) -> Result<OrderStatus, String> {
+    match raw {
+        "PENDING" => Ok(OrderStatus::Pending),
+        "OPEN" => Ok(OrderStatus::Open),
+        "TRIGGER_PENDING" => Ok(OrderStatus::TriggerPending),
+        "COMPLETE" => Ok(OrderStatus::Complete),
+        "CANCELED" => Ok(OrderStatus::Canceled),
+        "REJECTED" => Ok(OrderStatus::Rejected),
+        "UNKNOWN" => Ok(OrderStatus::Unknown),
+        _ => Err(format!("invalid paper ledger order status '{raw}'")),
+    }
+}
+
+fn paper_position_to_json(pos: &BrokerPosition) -> Value {
+    json!({
+        "exchange": pos.exchange,
+        "token": pos.token,
+        "trading_symbol": pos.trading_symbol,
+        "product": product_to_str(pos.product),
+        "net_qty": pos.net_qty,
+        "buy_avg_paise": pos.buy_avg_paise,
+        "sell_avg_paise": pos.sell_avg_paise,
+        "ltp_paise": pos.ltp_paise,
+        "realized_pnl_paise": pos.realized_pnl_paise,
+        "unrealized_pnl_paise": pos.unrealized_pnl_paise,
+    })
+}
+
+fn paper_position_from_json(val: &Value) -> Result<BrokerPosition, String> {
+    let obj = val
+        .as_object()
+        .ok_or("paper ledger position entry must be a JSON object")?;
+    let req_str = |key: &str| -> Result<String, String> {
+        obj.get(key)
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned)
+            .ok_or_else(|| format!("paper ledger position missing string '{key}'"))
+    };
+    let req_i64 = |key: &str| -> Result<i64, String> {
+        obj.get(key)
+            .and_then(Value::as_i64)
+            .ok_or_else(|| format!("paper ledger position missing integer '{key}'"))
+    };
+    let opt_i64 = |key: &str| -> Result<Option<i64>, String> {
+        match obj.get(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(v) => v
+                .as_i64()
+                .map(Some)
+                .ok_or_else(|| format!("paper ledger position '{key}' must be integer or null")),
+        }
+    };
+    let net_qty_raw = req_i64("net_qty")?;
+    let net_qty = i32::try_from(net_qty_raw)
+        .map_err(|_| "paper ledger position net_qty out of i32 range".to_owned())?;
+    Ok(BrokerPosition {
+        exchange: req_str("exchange")?,
+        token: req_str("token")?,
+        trading_symbol: req_str("trading_symbol")?,
+        product: product_from_str(&req_str("product")?)?,
+        net_qty,
+        buy_avg_paise: opt_i64("buy_avg_paise")?,
+        sell_avg_paise: opt_i64("sell_avg_paise")?,
+        ltp_paise: opt_i64("ltp_paise")?,
+        realized_pnl_paise: req_i64("realized_pnl_paise")?,
+        unrealized_pnl_paise: req_i64("unrealized_pnl_paise")?,
+    })
+}
+
+fn paper_order_to_json(ord: &BrokerOrder) -> Value {
+    json!({
+        "order_id": ord.order_id,
+        "exchange": ord.exchange,
+        "trading_symbol": ord.trading_symbol,
+        "side": side_to_str(ord.side),
+        "product": product_to_str(ord.product),
+        "status": order_status_to_str(ord.status),
+        "requested_qty": ord.requested_qty,
+        "filled_qty": ord.filled_qty,
+        "avg_fill_price_paise": ord.avg_fill_price_paise,
+        "limit_price_paise": ord.limit_price_paise,
+        "trigger_price_paise": ord.trigger_price_paise,
+        "client_tag": ord.client_tag,
+    })
+}
+
+fn paper_order_from_json(val: &Value) -> Result<BrokerOrder, String> {
+    let obj = val
+        .as_object()
+        .ok_or("paper ledger order entry must be a JSON object")?;
+    let req_str = |key: &str| -> Result<String, String> {
+        obj.get(key)
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned)
+            .ok_or_else(|| format!("paper ledger order missing string '{key}'"))
+    };
+    let req_u32 = |key: &str| -> Result<u32, String> {
+        let v = obj
+            .get(key)
+            .and_then(Value::as_u64)
+            .ok_or_else(|| format!("paper ledger order missing unsigned integer '{key}'"))?;
+        u32::try_from(v).map_err(|_| format!("paper ledger order '{key}' out of u32 range"))
+    };
+    let opt_i64 = |key: &str| -> Result<Option<i64>, String> {
+        match obj.get(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(v) => v
+                .as_i64()
+                .map(Some)
+                .ok_or_else(|| format!("paper ledger order '{key}' must be integer or null")),
+        }
+    };
+    let client_tag = match obj.get("client_tag") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(
+            v.as_str()
+                .ok_or("paper ledger order 'client_tag' must be string or null")?
+                .to_owned(),
+        ),
+    };
+    Ok(BrokerOrder {
+        order_id: req_str("order_id")?,
+        exchange: req_str("exchange")?,
+        trading_symbol: req_str("trading_symbol")?,
+        side: side_from_str(&req_str("side")?)?,
+        product: product_from_str(&req_str("product")?)?,
+        status: order_status_from_str(&req_str("status")?)?,
+        requested_qty: req_u32("requested_qty")?,
+        filled_qty: req_u32("filled_qty")?,
+        avg_fill_price_paise: opt_i64("avg_fill_price_paise")?,
+        limit_price_paise: opt_i64("limit_price_paise")?,
+        trigger_price_paise: opt_i64("trigger_price_paise")?,
+        client_tag,
+    })
 }
 
 #[cfg(test)]
@@ -1218,5 +1731,202 @@ mod tests {
             assert_eq!(status.is_active(), active);
             assert!(!status.as_str().is_empty());
         }
+    }
+
+    #[test]
+    fn durable_paper_broker_runs_with_zero_live_cash_survives_restart_and_fails_closed_on_corrupt_state()
+    {
+        struct ZeroCashBroker(DummyBroker);
+        impl Broker for ZeroCashBroker {
+            fn name(&self) -> &'static str {
+                self.0.name()
+            }
+            fn fee_schedule(&self) -> FeeSchedule {
+                self.0.fee_schedule()
+            }
+            fn ensure_session(&mut self) -> Result<(), BrokerError> {
+                self.0.ensure_session()
+            }
+            fn discover_option_chain_contracts(
+                &mut self,
+                underlying: &str,
+                now_ist: OffsetDateTime,
+            ) -> Result<ExpiryChainContracts, BrokerError> {
+                self.0.discover_option_chain_contracts(underlying, now_ist)
+            }
+            fn resolve_contracts_by_symbols(
+                &mut self,
+                underlying: &str,
+                trading_symbols: &[String],
+                now_ist: OffsetDateTime,
+            ) -> Result<Vec<OptionContract>, BrokerError> {
+                self.0
+                    .resolve_contracts_by_symbols(underlying, trading_symbols, now_ist)
+            }
+            fn get_spot_quote(&mut self, symbol: &str) -> Result<MarketQuote, BrokerError> {
+                self.0.get_spot_quote(symbol)
+            }
+            fn get_option_quotes(
+                &mut self,
+                contracts: &[OptionContract],
+            ) -> Result<Vec<(OptionContract, MarketQuote)>, BrokerError> {
+                self.0.get_option_quotes(contracts)
+            }
+            fn get_account_limits(&mut self) -> Result<AccountLimits, BrokerError> {
+                // Simulate a live Shoonya account with Rs 0.00 cash.
+                Ok(AccountLimits {
+                    cash_paise: 0,
+                    collateral_paise: 0,
+                    payin_paise: 0,
+                    payout_paise: 0,
+                    margin_used_paise: 0,
+                })
+            }
+            fn get_positions(&mut self) -> Result<Vec<BrokerPosition>, BrokerError> {
+                self.0.get_positions()
+            }
+            fn get_orders(&mut self) -> Result<Vec<BrokerOrder>, BrokerError> {
+                self.0.get_orders()
+            }
+            fn place_order(&mut self, request: &OrderRequest) -> Result<OrderPlacement, BrokerError> {
+                self.0.place_order(request)
+            }
+            fn cancel_order(&mut self, order_id: &str) -> Result<(), BrokerError> {
+                self.0.cancel_order(order_id)
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "nifty-paper-durable-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let state_path = dir.join("nifty-spread-pilot.paper-state.json");
+        let quote = MarketQuote {
+            ltp_paise: Some(10_000),
+            bid_paise: Some(9_950),
+            ask_paise: Some(10_050),
+            ..MarketQuote::default()
+        };
+        let contract = sample_contract();
+
+        // 1. Start with Rs 0 live cash and Rs 200,000 virtual capital; fill a short spread leg.
+        {
+            let mut paper = PaperBroker::with_capital_and_state(
+                ZeroCashBroker(DummyBroker {
+                    quote,
+                    positions: vec![],
+                }),
+                20_000_000,
+                state_path.clone(),
+            )
+            .unwrap();
+            assert_eq!(
+                paper.get_account_limits().unwrap().available_margin_paise(),
+                20_000_000
+            );
+            let _ = paper
+                .get_option_quotes(std::slice::from_ref(&contract))
+                .unwrap();
+            let req = OrderRequest {
+                exchange: "NFO".to_owned(),
+                token: contract.token.clone(),
+                trading_symbol: contract.trading_symbol.clone(),
+                side: OrderSide::Sell,
+                product: ProductType::Margin,
+                quantity: 65,
+                price_type: OrderPriceType::Limit { price_paise: 9_950 },
+                retention: Retention::Day,
+                client_tag: "entry-short".to_owned(),
+            };
+            let _ = paper.place_order(&req).unwrap();
+            assert_eq!(paper.get_positions().unwrap()[0].net_qty, -65);
+            // Virtual margin drops by Rs 50,000 for 1 short lot.
+            assert_eq!(
+                paper.get_account_limits().unwrap().available_margin_paise(),
+                15_000_000
+            );
+            // Second write (overwrite existing file on Windows + Unix) with resting Open order.
+            let resting = OrderRequest {
+                price_type: OrderPriceType::Limit { price_paise: 9_800 },
+                side: OrderSide::Buy,
+                client_tag: "resting-exit".to_owned(),
+                ..req.clone()
+            };
+            let _ = paper.place_order(&resting).unwrap();
+        }
+
+        // 2. Read-only view (--status --paper) MUST NOT fill resting order or mutate disk state.
+        {
+            let marketable_quote = MarketQuote {
+                ltp_paise: Some(9_750),
+                bid_paise: Some(9_700),
+                ask_paise: Some(9_780),
+                ..MarketQuote::default()
+            };
+            let mut ro = PaperBroker::read_only_with_capital_and_state(
+                ZeroCashBroker(DummyBroker {
+                    quote: marketable_quote,
+                    positions: vec![],
+                }),
+                20_000_000,
+                &state_path,
+            )
+            .unwrap();
+            let _ = ro
+                .get_option_quotes(std::slice::from_ref(&contract))
+                .unwrap();
+            // Position stays -65, resting order stays Open, unrealized P&L updated (+13,000 paise = +Rs 130).
+            let pos = &ro.get_positions().unwrap()[0];
+            assert_eq!(pos.net_qty, -65);
+            assert_eq!(pos.unrealized_pnl_paise, (9_950 - 9_750) * 65);
+            assert_eq!(
+                ro.get_orders()
+                    .unwrap()
+                    .iter()
+                    .filter(|o| o.status == OrderStatus::Open)
+                    .count(),
+                1
+            );
+        }
+
+        // 3. Simulate process crash + restart: fresh PaperBroker loads persisted position & order IDs.
+        {
+            let mut restarted = PaperBroker::with_capital_and_state(
+                ZeroCashBroker(DummyBroker {
+                    quote,
+                    positions: vec![],
+                }),
+                20_000_000,
+                state_path.clone(),
+            )
+            .unwrap();
+            let positions = restarted.get_positions().unwrap();
+            assert_eq!(positions.len(), 1);
+            assert_eq!(positions[0].net_qty, -65);
+            assert_eq!(positions[0].sell_avg_paise, Some(9_950));
+            assert_eq!(restarted.get_orders().unwrap().len(), 2);
+            assert_eq!(
+                restarted
+                    .get_account_limits()
+                    .unwrap()
+                    .available_margin_paise(),
+                15_000_000
+            );
+        }
+
+        // 3. Corrupted state file fails closed instead of silently wiping paper positions.
+        std::fs::write(&state_path, "{corrupt json").unwrap();
+        assert!(
+            PaperBroker::with_capital_and_state(
+                ZeroCashBroker(DummyBroker {
+                    quote,
+                    positions: vec![],
+                }),
+                20_000_000,
+                state_path.clone(),
+            )
+            .is_err()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

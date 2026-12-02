@@ -53,6 +53,7 @@ pub struct PilotConfig {
     pub max_loss_rupees: Option<f64>,
     pub invalidation_spot_rs: Option<f64>,
     pub min_margin_per_lot_rs: f64,
+    pub paper_capital_rs: f64,
     pub poll_interval: Duration,
     pub order_wait_timeout: Duration,
     pub order_poll_step: Duration,
@@ -99,6 +100,7 @@ impl Default for PilotConfig {
             max_loss_rupees: None,
             invalidation_spot_rs: None,
             min_margin_per_lot_rs: 50_000.0,
+            paper_capital_rs: 200_000.0,
             poll_interval: Duration::from_secs(15),
             order_wait_timeout: Duration::from_millis(4_000),
             order_poll_step: Duration::from_millis(400),
@@ -293,6 +295,8 @@ impl PilotConfig {
             invalidation_spot_rs: parse_opt_f64("NIFTY_INVALIDATION_SPOT")?,
             min_margin_per_lot_rs: parse_opt_f64("NIFTY_MIN_MARGIN_PER_LOT_RUPEES")?
                 .unwrap_or(defaults.min_margin_per_lot_rs),
+            paper_capital_rs: parse_opt_f64("NIFTY_PAPER_CAPITAL_RUPEES")?
+                .unwrap_or(defaults.paper_capital_rs),
             poll_interval: Duration::from_secs(poll_secs),
             order_wait_timeout: Duration::from_millis(order_wait_ms),
             order_poll_step: defaults.order_poll_step,
@@ -1997,11 +2001,20 @@ fn persist_guardian_state(
                 .map_err(|e| format!("cannot serialize guardian state: {e}"))?;
             f.flush()
                 .map_err(|e| format!("cannot flush {}: {e}", tmp.display()))?;
+            f.sync_all()
+                .map_err(|e| format!("cannot sync {}: {e}", tmp.display()))?;
             drop(f);
             std::fs::rename(&tmp, &path).map_err(|e| {
                 let _ = std::fs::remove_file(&tmp);
                 format!("cannot rename {} -> {}: {e}", tmp.display(), path.display())
-            })
+            })?;
+            #[cfg(unix)]
+            {
+                if let Ok(dir) = std::fs::File::open(audit_dir) {
+                    let _ = dir.sync_all();
+                }
+            }
+            Ok(())
         }
     }
 }
@@ -2088,6 +2101,40 @@ pub fn format_scan_report(
             best.net_theta_pts_day,
             best.oi_wall_backed
         ));
+        let alternate = match best.edge_tier {
+            crate::strategy::EdgeTier::CoreIncome => ranked.best_high_pop_1sd.as_ref(),
+            crate::strategy::EdgeTier::HighPop1Sd => ranked.best_core_income.as_ref(),
+            crate::strategy::EdgeTier::BelowEdgeGate => None,
+        }
+        .filter(|alt| {
+            alt.short_contract.trading_symbol != best.short_contract.trading_symbol
+                || alt.long_contract.trading_symbol != best.long_contract.trading_symbol
+        });
+        if let Some(alt) = alternate {
+            let alt_kind = match alt.option_kind {
+                OptionKind::Call => "BEAR CALL",
+                OptionKind::Put => "BULL PUT",
+            };
+            out.push_str(&format!(
+                "\nALTERNATE TIER ({} | {alt_kind}):\n\
+                 - SELL {} @ Rs {:.2} (Delta {:+.3}) / BUY {} @ Rs {:.2}\n\
+                 - Net Credit: Rs {:.2} ({:.1}% of {:.0}w) | Max Profit: Rs {:.2} | Max Loss: Rs {:.2} | PoP: {:.1}% | Theta: Rs {:+.2}/d | OI Wall: {}\n",
+                alt.edge_tier.as_str(),
+                alt.short_contract.trading_symbol,
+                alt.short_entry_rs,
+                alt.short_delta,
+                alt.long_contract.trading_symbol,
+                alt.long_entry_rs,
+                alt.entry_credit_pts,
+                alt.credit_to_width_pct,
+                alt.width_pts,
+                alt.max_profit_net_rs,
+                alt.max_loss_net_rs,
+                alt.pop_terminal_pct,
+                alt.net_theta_rs_day,
+                alt.oi_wall_backed,
+            ));
+        }
     } else {
         out.push_str(
             "\nVERDICT: NO_POSITION_RECOMMENDED — DO NOT ENTER A SPREAD NOW (no spread passed CORE_INCOME or HIGH_POP_1SD gates).\n",

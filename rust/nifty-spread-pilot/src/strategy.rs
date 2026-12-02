@@ -292,6 +292,8 @@ pub struct RankOutcome {
     pub diagnostics: ChainDiagnostics,
     pub evaluated_pairs: usize,
     pub recommended: Option<CandidateSpread>,
+    pub best_core_income: Option<CandidateSpread>,
+    pub best_high_pop_1sd: Option<CandidateSpread>,
     pub qualified: Vec<CandidateSpread>,
     pub near_misses: Vec<CandidateSpread>,
 }
@@ -320,7 +322,7 @@ pub fn rank_candidate_spreads(
     };
 
     let mut evaluated_pairs = 0_usize;
-    let mut qualified = Vec::new();
+    let mut qualified: Vec<(CandidateSpread, bool, bool)> = Vec::new();
     let mut rejected = Vec::new();
 
     for &kind in kinds {
@@ -333,11 +335,24 @@ pub fn rank_candidate_spreads(
         let chain_has_oi = by_strike
             .values()
             .any(|(_, q)| q.open_interest.unwrap_or(0) > 0);
-        let max_side_oi = by_strike
-            .values()
-            .filter_map(|(_, q)| q.open_interest)
-            .max()
-            .unwrap_or(0);
+        // Compute OTM OI wall & max OTM OI so breached ITM peak-OI strikes never
+        // falsely mark unbacked OTM spreads as wall-backed.
+        let mut otm_wall: Option<(f64, u64)> = None;
+        for (&strike_paise, (_, q)) in &by_strike {
+            let k = paise_to_rupees(strike_paise);
+            let is_otm = match kind {
+                OptionKind::Call => k >= forward,
+                OptionKind::Put => k <= forward,
+            };
+            if is_otm
+                && let Some(oi) = q.open_interest
+                && oi > 0
+                && otm_wall.is_none_or(|(_, best_oi)| oi > best_oi)
+            {
+                otm_wall = Some((k, oi));
+            }
+        }
+        let max_side_oi = otm_wall.map(|(_, oi)| oi).unwrap_or(0);
 
         for (&short_strike_paise, (short_contract, short_quote)) in &by_strike {
             let k_short = paise_to_rupees(short_strike_paise);
@@ -459,19 +474,28 @@ pub fn rank_candidate_spreads(
                     .filter(|&h| h > 0.0)
                     .map(|h| cushion_pts / h);
 
-                let oi_wall_backed = if !chain_has_oi {
-                    true
+                let (oi_liquid, oi_wall_backed, short_oi_wall_ratio) = if !chain_has_oi {
+                    (true, true, 0.0)
                 } else {
                     let s_oi = short_quote.open_interest.unwrap_or(0);
-                    let near_wall = match kind {
-                        OptionKind::Call => diagnostics
-                            .max_call_oi_strike_rs
-                            .is_some_and(|wall| k_short >= wall - 100.0),
-                        OptionKind::Put => diagnostics
-                            .max_put_oi_strike_rs
-                            .is_some_and(|wall| k_short <= wall + 100.0),
+                    let l_oi = long_quote.open_interest.unwrap_or(0);
+                    let s_ratio = if max_side_oi > 0 {
+                        (s_oi as f64) / (max_side_oi as f64)
+                    } else {
+                        0.0
                     };
-                    (max_side_oi > 0 && (s_oi as f64) >= 0.30 * (max_side_oi as f64)) || near_wall
+                    let l_ratio = if max_side_oi > 0 {
+                        (l_oi as f64) / (max_side_oi as f64)
+                    } else {
+                        0.0
+                    };
+                    let liquid = s_ratio >= 0.05 && l_ratio >= 0.02;
+                    let wall_protects = otm_wall.is_some_and(|(wall, _)| match kind {
+                        OptionKind::Call => k_short >= wall,
+                        OptionKind::Put => k_short <= wall,
+                    });
+                    let backed = liquid && s_ratio >= 0.35 && wall_protects;
+                    (liquid, backed, s_ratio)
                 };
 
                 let passes_core = width_paise <= 25_000
@@ -479,7 +503,8 @@ pub fn rank_candidate_spreads(
                     && net_theta_pts_day >= 1.5
                     && cushion_pts >= 40.0
                     && (0.16..=0.42).contains(&abs_short_delta)
-                    && max_profit_net_rs > 0.0;
+                    && max_profit_net_rs > 0.0
+                    && oi_liquid;
 
                 let passes_high_pop = pop_terminal_pct >= 80.0
                     && otm_sigma_multiple.is_some_and(|m| m >= 0.85)
@@ -497,32 +522,44 @@ pub fn rank_candidate_spreads(
                     EdgeTier::BelowEdgeGate
                 };
 
-                let pop_frac = pop_terminal_pct / 100.0;
-                let rr_ratio = max_profit_net_rs / max_loss_net_rs.max(1.0);
-                let ev_norm = pop_frac * rr_ratio - (1.0 - pop_frac);
-                let theta_yield_pct = (net_theta_pts_day / width_pts) * 100.0;
-                let composite_score = match edge_tier {
-                    EdgeTier::CoreIncome => {
-                        40.0 * ev_norm
-                            + 25.0 * (pop_terminal_pct / 100.0)
-                            + 20.0 * (credit_to_width_pct / 35.0)
-                            + 15.0 * (theta_yield_pct / 2.5).min(1.5)
-                            + if oi_wall_backed { 3.0 } else { 0.0 }
-                    }
-                    EdgeTier::HighPop1Sd => {
-                        35.0 * (pop_terminal_pct / 100.0)
-                            + 25.0 * ev_norm
-                            + 20.0 * (otm_sigma_multiple.unwrap_or(0.0) / 1.25).min(1.4)
-                            + 12.0 * (credit_to_width_pct / 20.0)
-                            + 8.0 * (theta_yield_pct / 2.0).min(1.5)
-                            + if oi_wall_backed { 5.0 } else { 0.0 }
-                    }
-                    EdgeTier::BelowEdgeGate => {
-                        30.0 * ev_norm
-                            + 30.0 * (pop_terminal_pct / 100.0)
-                            + 20.0 * (credit_to_width_pct / 30.0)
-                    }
+                // Unified comparable score across CoreIncome and HighPop1Sd (matches spread_engine.py)
+                // plus bounded soft PCR alignment when bias == Auto.
+                let base_score = credit_to_width_pct
+                    + net_theta_pts_day * 3.5
+                    + (cushion_pts / 25.0)
+                    + (pop_terminal_pct * 0.15);
+                let oi_bonus = if chain_has_oi {
+                    3.0 * short_oi_wall_ratio.min(1.0) + if oi_wall_backed { 2.5 } else { 0.0 }
+                } else {
+                    0.0
                 };
+                let sigma_bonus = if otm_sigma_multiple.is_some_and(|m| m >= 0.85) {
+                    2.5
+                } else {
+                    0.0
+                };
+                let pcr_tilt = if bias == StrategyBias::Auto {
+                    diagnostics.chain_pcr_oi.map_or(0.0, |pcr| {
+                        if pcr < 0.92 {
+                            let mag = ((0.92 - pcr) * 15.0).clamp(0.0, 3.0);
+                            match kind {
+                                OptionKind::Call => mag,
+                                OptionKind::Put => -mag,
+                            }
+                        } else if pcr > 1.08 {
+                            let mag = ((pcr - 1.08) * 15.0).clamp(0.0, 3.0);
+                            match kind {
+                                OptionKind::Put => mag,
+                                OptionKind::Call => -mag,
+                            }
+                        } else {
+                            0.0
+                        }
+                    })
+                } else {
+                    0.0
+                };
+                let composite_score = base_score + oi_bonus + sigma_bonus + pcr_tilt;
 
                 let candidate = CandidateSpread {
                     option_kind: kind,
@@ -554,7 +591,7 @@ pub fn rank_candidate_spreads(
                 };
 
                 if edge_tier != EdgeTier::BelowEdgeGate {
-                    qualified.push(candidate);
+                    qualified.push((candidate, passes_core, passes_high_pop));
                 } else {
                     rejected.push(candidate);
                 }
@@ -562,14 +599,26 @@ pub fn rank_candidate_spreads(
         }
     }
 
-    qualified.sort_by(|a, b| b.composite_score.total_cmp(&a.composite_score));
+    qualified.sort_by(|a, b| b.0.composite_score.total_cmp(&a.0.composite_score));
     rejected.sort_by(|a, b| b.composite_score.total_cmp(&a.composite_score));
     rejected.truncate(3);
+
+    let best_core_income = qualified
+        .iter()
+        .find(|(_, is_core, _)| *is_core)
+        .map(|(c, _, _)| c.clone());
+    let best_high_pop_1sd = qualified
+        .iter()
+        .find(|(_, _, is_hp)| *is_hp)
+        .map(|(c, _, _)| c.clone());
+    let qualified: Vec<CandidateSpread> = qualified.into_iter().map(|(c, _, _)| c).collect();
 
     Ok(RankOutcome {
         diagnostics,
         evaluated_pairs,
         recommended: qualified.first().cloned(),
+        best_core_income,
+        best_high_pop_1sd,
         qualified,
         near_misses: rejected,
     })
@@ -1490,6 +1539,99 @@ mod tests {
             eval_kill
                 .kill_reasons
                 .contains(&"intraday_square_off_window")
+        );
+    }
+
+    #[test]
+    fn oi_wall_backing_rejects_in_front_of_wall_and_pcr_tilts_auto_mode() {
+        let forward = 25_550.0;
+        let t_days = 6.2;
+        let t_years = t_days / 365.0;
+        let iv = 0.18;
+        let mut chain = Vec::new();
+        for strike in (24_700..=26_500).step_by(50) {
+            let k = strike as f64;
+            for (kind, prefix) in [(OptionKind::Call, 'C'), (OptionKind::Put, 'P')] {
+                let theo = crate::math::black76_price(forward, k, t_years, iv, kind, 0.065);
+                let oi = match (kind, strike) {
+                    // Bearish PCR (< 0.92): Calls have ~2x Put OI, walls at 26000 CE and 25000 PE.
+                    (OptionKind::Call, 26_000) => 12_000_000,
+                    (OptionKind::Call, s) if s % 100 == 0 => 4_500_000,
+                    (OptionKind::Call, _) => 1_200_000,
+                    (OptionKind::Put, 25_000) => 8_000_000,
+                    (OptionKind::Put, 25_050) => 900_000, // 11.25% of wall, AND in front of 25000!
+                    (OptionKind::Put, s) if s % 100 == 0 => 2_500_000,
+                    (OptionKind::Put, _) => 700_000,
+                };
+                let c = OptionContract {
+                    exchange: "NFO".to_owned(),
+                    token: format!("{prefix}{strike}"),
+                    trading_symbol: format!("NIFTY08DEC26{prefix}{strike}"),
+                    underlying: "NIFTY".to_owned(),
+                    expiry: Date::from_calendar_date(2026, Month::December, 8).unwrap(),
+                    strike_paise: strike * 100,
+                    option_kind: kind,
+                    lot_size: 65,
+                    tick_paise: 5,
+                };
+                let q = MarketQuote {
+                    ltp_paise: rupees_to_paise(theo),
+                    bid_paise: rupees_to_paise((theo - 0.5).max(0.05)),
+                    ask_paise: rupees_to_paise(theo + 0.5),
+                    open_interest: Some(oi),
+                    ..MarketQuote::default()
+                };
+                chain.push((c, q));
+            }
+        }
+
+        // 1. Put 25050/24900 is 50 pts IN FRONT of 25000 wall -> MUST NOT be oi_wall_backed.
+        let put_rank = rank_candidate_spreads(
+            25_480.0,
+            t_days,
+            StrategyBias::BullPut,
+            1,
+            &chain,
+            FeeSchedule::shoonya_2026(),
+            true,
+        )
+        .unwrap();
+        if let Some(in_front) = put_rank
+            .qualified
+            .iter()
+            .find(|c| c.short_contract.strike_paise == 25_050 * 100)
+        {
+            assert!(
+                !in_front.oi_wall_backed,
+                "25050 PE sits in front of 25000 PE wall and must not be marked wall-backed"
+            );
+        }
+        // Put 25000 short strike sits AT the 25000 PE wall with 100% OI ratio -> IS wall-backed.
+        let at_wall = put_rank
+            .qualified
+            .iter()
+            .find(|c| c.short_contract.strike_paise == 25_000 * 100)
+            .expect("25000 PE spread should be ranked");
+        assert!(at_wall.oi_wall_backed);
+
+        // 2. Auto mode under bearish PCR (< 0.92) with symmetric IV should favor Bear Call,
+        //    and both tier picks should be surfaced when available.
+        let auto_rank = rank_candidate_spreads(
+            25_480.0,
+            t_days,
+            StrategyBias::Auto,
+            1,
+            &chain,
+            FeeSchedule::shoonya_2026(),
+            true,
+        )
+        .unwrap();
+        assert!(auto_rank.diagnostics.chain_pcr_oi.unwrap() < 0.92);
+        assert!(auto_rank.best_core_income.is_some());
+        assert!(auto_rank.best_high_pop_1sd.is_some());
+        assert_eq!(
+            auto_rank.recommended.as_ref().unwrap().option_kind,
+            OptionKind::Call
         );
     }
 }
