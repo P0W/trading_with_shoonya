@@ -544,6 +544,74 @@ pub struct PilotEngine<B> {
     config: PilotConfig,
     armed_guardian: Option<ArmedGuardianState>,
     guardian_load_error: Option<String>,
+    last_reconcile_audit: Option<(String, OffsetDateTime)>,
+    last_eval_audit: Option<(String, i64, OffsetDateTime)>,
+    last_market_closed_audit: Option<OffsetDateTime>,
+}
+
+const ROUTINE_AUDIT_HEARTBEAT_SECS: i64 = 900;
+const CLOSED_MARKET_HEARTBEAT_SECS: i64 = 3600;
+const HOLD_PNL_DELTA_PAISE: i64 = 25_000; // Rs 250 hysteresis
+const HOLD_PNL_DELTA_RS: f64 = 250.0;
+
+/// Deduplicates noisy routine loop lines (`HOLD`, `Market closed`, idle `Account flat`)
+/// so multi-week daemon logs stay compact while every trade, regime change, >= Rs 250
+/// P&L move from the last printed value, or periodic heartbeat is still printed immediately.
+fn should_print_loop_summary(
+    summary: &str,
+    now_ist: OffsetDateTime,
+    idle_market_closed: bool,
+    last_routine: &mut Option<(String, Option<f64>, OffsetDateTime)>,
+) -> bool {
+    let is_closed = idle_market_closed
+        || summary.starts_with("Market closed;")
+        || summary.starts_with("Account flat; outside NSE entry window");
+    let is_routine_hold = summary.starts_with("HOLD ");
+    let is_routine_flat = summary.starts_with("Account flat; NIFTY_ALLOW_NEW_ENTRY=false");
+
+    if !is_closed && !is_routine_hold && !is_routine_flat {
+        *last_routine = None;
+        return true;
+    }
+
+    let (key, pnl_opt, heartbeat_secs) = if is_routine_hold {
+        // Strip the fluctuating rupee P&L from the structural key (symbols/qty/regime/verdict)
+        // and apply Rs 250 hysteresis against the last printed P&L so boundary oscillation stays quiet.
+        if let Some((prefix, rest)) = summary.split_once("| Net P&L: Rs ")
+            && let Some((pnl_str, suffix)) = rest.split_once(" | ")
+            && let Ok(pnl_rs) = pnl_str.trim().parse::<f64>()
+        {
+            (
+                format!("{prefix}| {suffix}"),
+                Some(pnl_rs),
+                ROUTINE_AUDIT_HEARTBEAT_SECS,
+            )
+        } else {
+            (summary.to_owned(), None, ROUTINE_AUDIT_HEARTBEAT_SECS)
+        }
+    } else if is_closed {
+        (summary.to_owned(), None, CLOSED_MARKET_HEARTBEAT_SECS)
+    } else {
+        (summary.to_owned(), None, ROUTINE_AUDIT_HEARTBEAT_SECS)
+    };
+
+    let emit = match last_routine {
+        None => true,
+        Some((prev_key, prev_pnl, prev_at)) => {
+            let pnl_moved = match (*prev_pnl, pnl_opt) {
+                (Some(prev), Some(curr)) => (curr - prev).abs() >= HOLD_PNL_DELTA_RS,
+                (None, None) => false,
+                _ => true,
+            };
+            prev_key != &key
+                || pnl_moved
+                || (now_ist - *prev_at).whole_seconds() >= heartbeat_secs
+        }
+    };
+    if emit {
+        *last_routine = Some((key, pnl_opt, now_ist));
+    }
+    emit
 }
 
 impl<B: Broker> PilotEngine<B> {
@@ -557,7 +625,110 @@ impl<B: Broker> PilotEngine<B> {
             config,
             armed_guardian,
             guardian_load_error,
+            last_reconcile_audit: None,
+            last_eval_audit: None,
+            last_market_closed_audit: None,
         }
+    }
+
+    fn log_reconcile_audit_if_due(
+        &mut self,
+        audit: &mut AuditLog,
+        state: &ReconciledState,
+        open_positions: usize,
+        active_orders: usize,
+        now_ist: OffsetDateTime,
+    ) -> Result<(), String> {
+        let identity = match state {
+            ReconciledState::Flat => "flat".to_owned(),
+            ReconciledState::ActiveMatchedSpread(a) => format!(
+                "{}:{}:{}",
+                a.short_contract.trading_symbol, a.long_contract.trading_symbol, a.qty
+            ),
+            ReconciledState::LongOnlyOrphan { contract, qty, .. } => {
+                format!("orphan:{}:{qty}", contract.trading_symbol)
+            }
+            ReconciledState::UncoveredOrUnrecognized {
+                short_qty,
+                long_qty,
+                reason,
+            } => format!("uncovered:{short_qty}:{long_qty}:{reason}"),
+        };
+        let key = format!("{}:{open_positions}:{active_orders}:{identity}", state.label());
+        let emit = match &self.last_reconcile_audit {
+            None => true,
+            Some((prev_key, prev_at)) => {
+                prev_key != &key
+                    || (now_ist - *prev_at).whole_seconds() >= ROUTINE_AUDIT_HEARTBEAT_SECS
+            }
+        };
+        if emit {
+            log_event(
+                audit,
+                AuditEvent::Reconciled {
+                    state: state.label(),
+                    open_positions,
+                    active_orders,
+                },
+            )?;
+            // Advance dedup state only after audit persistence succeeds.
+            self.last_reconcile_audit = Some((key, now_ist));
+        }
+        Ok(())
+    }
+
+    fn log_eval_audit_if_due(
+        &mut self,
+        audit: &mut AuditLog,
+        active: &ActiveSpread,
+        eval: &LiveSpreadEvaluation,
+        now_ist: OffsetDateTime,
+        force: bool,
+    ) -> Result<(), String> {
+        let regime = eval.oco_regime.as_str();
+        let verdict = eval.verdict.as_str();
+        let net_pnl_paise = rupees_to_paise(eval.net_pnl_rs).unwrap_or(0);
+        let key = format!(
+            "{}:{}:{}:{regime}:{verdict}",
+            active.short_contract.trading_symbol, active.long_contract.trading_symbol, active.qty
+        );
+        let emit = force
+            || match &self.last_eval_audit {
+                None => true,
+                Some((prev_key, prev_pnl, prev_at)) => {
+                    prev_key != &key
+                        || (net_pnl_paise - *prev_pnl).abs() >= HOLD_PNL_DELTA_PAISE
+                        || (now_ist - *prev_at).whole_seconds() >= ROUTINE_AUDIT_HEARTBEAT_SECS
+                }
+            };
+        if emit {
+            log_event(
+                audit,
+                AuditEvent::SpreadEvaluated {
+                    regime,
+                    verdict,
+                    net_pnl_paise,
+                },
+            )?;
+            self.last_eval_audit = Some((key, net_pnl_paise, now_ist));
+        }
+        Ok(())
+    }
+
+    fn log_market_closed_audit_if_due(
+        &mut self,
+        audit: &mut AuditLog,
+        now_ist: OffsetDateTime,
+    ) -> Result<(), String> {
+        let emit = match self.last_market_closed_audit {
+            None => true,
+            Some(prev_at) => (now_ist - prev_at).whole_seconds() >= CLOSED_MARKET_HEARTBEAT_SECS,
+        };
+        if emit {
+            log_event(audit, AuditEvent::MarketClosedSkip)?;
+            self.last_market_closed_audit = Some(now_ist);
+        }
+        Ok(())
     }
 
     pub fn broker_mut(&mut self) -> &mut B {
@@ -643,14 +814,7 @@ impl<B: Broker> PilotEngine<B> {
 
         if open_pos.is_empty() && active_ords.is_empty() {
             let state = ReconciledState::Flat;
-            log_event(
-                audit,
-                AuditEvent::Reconciled {
-                    state: state.label(),
-                    open_positions: 0,
-                    active_orders: 0,
-                },
-            )?;
+            self.log_reconcile_audit_if_due(audit, &state, 0, 0, now_ist)?;
             return Ok((state, open_pos, active_ords));
         }
 
@@ -761,13 +925,12 @@ impl<B: Broker> PilotEngine<B> {
             },
         };
 
-        log_event(
+        self.log_reconcile_audit_if_due(
             audit,
-            AuditEvent::Reconciled {
-                state: state.label(),
-                open_positions: open_pos.len(),
-                active_orders: active_ords.len(),
-            },
+            &state,
+            open_pos.len(),
+            active_ords.len(),
+            now_ist,
         )?;
         if let ReconciledState::UncoveredOrUnrecognized {
             short_qty,
@@ -991,9 +1154,10 @@ impl<B: Broker> PilotEngine<B> {
                 product,
                 qty,
             } => {
+                self.last_eval_audit = None;
                 self.set_armed_guardian(None)?;
                 if !self.config.bypass_market_hours && !is_market_open_ist(now_ist) {
-                    log_event(audit, AuditEvent::MarketClosedSkip)?;
+                    self.log_market_closed_audit_if_due(audit, now_ist)?;
                     return Ok(format!(
                         "Market closed; orphan long {} (+{qty}) deferred until market open.",
                         contract.trading_symbol
@@ -1016,7 +1180,7 @@ impl<B: Broker> PilotEngine<B> {
             }
             ReconciledState::ActiveMatchedSpread(active) => {
                 if !self.config.bypass_market_hours && !is_market_open_ist(now_ist) {
-                    log_event(audit, AuditEvent::MarketClosedSkip)?;
+                    self.log_market_closed_audit_if_due(audit, now_ist)?;
                     return Ok(format!(
                         "Market closed; holding matched spread -{} / +{} ({} qty).",
                         active.short_contract.trading_symbol,
@@ -1027,15 +1191,19 @@ impl<B: Broker> PilotEngine<B> {
                 self.guard_active_spread(&active, &active_ords, audit, now_ist)
             }
             ReconciledState::Flat => {
+                self.last_eval_audit = None;
                 self.set_armed_guardian(None)?;
                 if !self.config.allow_new_entry {
+                    if !self.config.bypass_market_hours && !is_market_open_ist(now_ist) {
+                        self.log_market_closed_audit_if_due(audit, now_ist)?;
+                    }
                     return Ok(
                         "Account flat; NIFTY_ALLOW_NEW_ENTRY=false (guardian-only mode)."
                             .to_owned(),
                     );
                 }
                 if !self.config.bypass_market_hours && !is_entry_window_open_ist(now_ist) {
-                    log_event(audit, AuditEvent::MarketClosedSkip)?;
+                    self.log_market_closed_audit_if_due(audit, now_ist)?;
                     return Ok(
                         "Account flat; outside NSE entry window (09:20-15:00 IST Mon-Fri)."
                             .to_owned(),
@@ -1072,13 +1240,28 @@ impl<B: Broker> PilotEngine<B> {
             self.config.lots
         );
         let mut completed = 0_usize;
+        let mut last_routine_log: Option<(String, Option<f64>, OffsetDateTime)> = None;
         loop {
             let now_ist = crate::market::ist_now()?;
+            let mut idle_market_closed = false;
             match self.run_cycle(audit, now_ist) {
                 Ok(summary) => {
-                    println!("[{}] {summary}", now_ist);
+                    idle_market_closed = summary.starts_with("Market closed;")
+                        || summary.starts_with("Account flat; outside NSE entry window")
+                        || (summary.starts_with("Account flat; NIFTY_ALLOW_NEW_ENTRY=false")
+                            && !self.config.bypass_market_hours
+                            && !is_market_open_ist(now_ist));
+                    if should_print_loop_summary(
+                        &summary,
+                        now_ist,
+                        idle_market_closed,
+                        &mut last_routine_log,
+                    ) {
+                        println!("[{}] {summary}", now_ist);
+                    }
                 }
                 Err(err) => {
+                    last_routine_log = None;
                     eprintln!("[{}] ERROR: {err}", now_ist);
                     if err.starts_with("Fail-closed halt:") {
                         return Err(err);
@@ -1090,7 +1273,12 @@ impl<B: Broker> PilotEngine<B> {
                 return Ok(());
             }
             if !self.config.poll_interval.is_zero() {
-                std::thread::sleep(self.config.poll_interval);
+                let sleep_for = if idle_market_closed {
+                    self.config.poll_interval.max(Duration::from_secs(60))
+                } else {
+                    self.config.poll_interval
+                };
+                std::thread::sleep(sleep_for);
             }
         }
     }
@@ -1528,15 +1716,6 @@ impl<B: Broker> PilotEngine<B> {
             }
             Err(e) => return Err(e),
         };
-        log_event(
-            audit,
-            AuditEvent::SpreadEvaluated {
-                regime: eval.oco_regime.as_str(),
-                verdict: eval.verdict.as_str(),
-                net_pnl_paise: rupees_to_paise(eval.net_pnl_rs).unwrap_or(0),
-            },
-        )?;
-
         if !self
             .armed_guardian
             .as_ref()
@@ -1567,11 +1746,14 @@ impl<B: Broker> PilotEngine<B> {
             }
         }
 
+        self.log_eval_audit_if_due(audit, active, &eval, now_ist, close_reason.is_some())?;
+
         if let Some(reason) = close_reason {
             // Preserve `armed_guardian` until `execute_spread_exit` succeeds so a transient
             // exit failure never forgets a ratcheted profit-lock or scratch state!
             let res = self.execute_spread_exit(active, active_ords, reason, audit)?;
             self.set_armed_guardian(None)?;
+            self.last_eval_audit = None;
             return Ok(res);
         }
 
@@ -1626,7 +1808,14 @@ impl<B: Broker> PilotEngine<B> {
                 );
             }
             OcoRegime::LossMinimizationOco if !next.profit_lock_active => {
-                next.was_underwater = true;
+                // Arm defensive breakeven-scratch only after a genuine adverse drawdown,
+                // scaled with quantity + round-trip charges so neither 1-lot nor multi-lot
+                // entry bid-ask / fee drag falsely triggers breakeven scratch churn.
+                let scratch_arm_drawdown_rs = (eval.effective_loss_cap_rs * 0.12)
+                    .max(eval.charges.total_charges_rs + 4.5 * q);
+                if eval.net_pnl_rs <= -scratch_arm_drawdown_rs {
+                    next.was_underwater = true;
+                }
                 let dmg_debit = eval.oco.as_ref().map_or(fallback_cap_debit_pts, |oco| {
                     (oco.short_upper_trigger_rs - oco.long_upper_trigger_rs)
                         .max(eval.exec_exit_debit_pts + 0.50)
@@ -3009,6 +3198,129 @@ mod tests {
         let st_halt = weird_engine.run_status(&mut audit, weekday_open).unwrap();
         assert!(st_halt.contains("ALERT — HALTED"));
         assert!(weird_engine.run_cycle(&mut audit, weekday_open).is_err());
+
+        drop(audit);
+        let _ = std::fs::remove_file(log_path);
+    }
+
+    #[test]
+    fn entry_bid_ask_drag_does_not_trigger_false_breakeven_scratch_and_loop_logs_stay_compact() {
+        let expiry = Date::from_calendar_date(2026, Month::December, 1).unwrap();
+        let t0 = OffsetDateTime::from_unix_timestamp(1_795_400_000)
+            .unwrap()
+            .replace_date(Date::from_calendar_date(2026, Month::November, 25).unwrap())
+            .replace_time(Time::from_hms(11, 0, 0).unwrap());
+        let (log_path, mut audit) = temp_audit();
+
+        // Simulate fresh credit spread with normal -Rs 42 entry bid-ask + charges drag.
+        let mut broker = ScriptedBroker::build_chain(25_400.0, expiry, 6.0, 0.16);
+        broker.positions = vec![
+            BrokerPosition {
+                exchange: "NFO".to_owned(),
+                token: "1".to_owned(),
+                trading_symbol: "NIFTY01DEC26C25500".to_owned(),
+                product: ProductType::Margin,
+                net_qty: -65,
+                buy_avg_paise: None,
+                sell_avg_paise: Some(9_000),
+                ltp_paise: Some(9_000),
+                realized_pnl_paise: 0,
+                unrealized_pnl_paise: 0,
+            },
+            BrokerPosition {
+                exchange: "NFO".to_owned(),
+                token: "2".to_owned(),
+                trading_symbol: "NIFTY01DEC26C25700".to_owned(),
+                product: ProductType::Margin,
+                net_qty: 65,
+                buy_avg_paise: Some(4_000),
+                sell_avg_paise: None,
+                ltp_paise: Some(4_000),
+                realized_pnl_paise: 0,
+                unrealized_pnl_paise: 0,
+            },
+        ];
+        broker.quotes.insert(
+            "NIFTY01DEC26C25500".to_owned(),
+            MarketQuote {
+                ltp_paise: Some(9_000),
+                bid_paise: Some(8_995),
+                ask_paise: Some(9_005),
+                ..MarketQuote::default()
+            },
+        );
+        broker.quotes.insert(
+            "NIFTY01DEC26C25700".to_owned(),
+            MarketQuote {
+                ltp_paise: Some(4_000),
+                bid_paise: Some(3_995),
+                ask_paise: Some(4_005),
+                ..MarketQuote::default()
+            },
+        );
+
+        let mut engine = PilotEngine::new(
+            broker,
+            PilotConfig {
+                target_net_rupees: Some(2_500.0),
+                max_loss_rupees: Some(4_000.0),
+                order_poll_step: Duration::ZERO,
+                poll_interval: Duration::ZERO,
+                bypass_market_hours: true,
+                allow_new_entry: false,
+                ..test_cfg()
+            },
+        );
+        let hold1 = engine.run_cycle(&mut audit, t0).unwrap();
+        assert!(hold1.contains("LOSS_MINIMIZATION_OCO"), "{hold1}");
+
+        // Next tick moves slightly green (+Rs 25 net): must HOLD, NOT churn-scratch!
+        engine.broker_mut().quotes.insert(
+            "NIFTY01DEC26C25500".to_owned(),
+            MarketQuote {
+                ltp_paise: Some(8_880),
+                bid_paise: Some(8_875),
+                ask_paise: Some(8_885),
+                ..MarketQuote::default()
+            },
+        );
+        let hold2 = engine.run_cycle(&mut audit, t0).unwrap();
+        assert!(
+            hold2.starts_with("HOLD ") && !hold2.contains("oco_breakeven_scratch_triggered"),
+            "Entry friction must not arm breakeven scratch: {hold2}"
+        );
+
+        // Verify loop log deduplication uses Rs 250 hysteresis (no Rs 250 boundary chatter)
+        // while emitting state changes, >= Rs 250 moves, and periodic heartbeats.
+        let mut last = None;
+        let h_a = "HOLD -NIFTY01DEC26C25500 / +NIFTY01DEC26C25700 (65 qty) | Net P&L: Rs -249.99 | Regime: LOSS_MINIMIZATION_OCO | Verdict: HOLD_WITH_LOSS_MINIMIZATION_OCO";
+        let h_b = "HOLD -NIFTY01DEC26C25500 / +NIFTY01DEC26C25700 (65 qty) | Net P&L: Rs -250.01 | Regime: LOSS_MINIMIZATION_OCO | Verdict: HOLD_WITH_LOSS_MINIMIZATION_OCO";
+        let h_c = "HOLD -NIFTY01DEC26C25500 / +NIFTY01DEC26C25700 (65 qty) | Net P&L: Rs +310.00 | Regime: PROFIT_LOCK_INFEASIBLE | Verdict: HOLD_WITH_TIGHT_OCO_OR_BOOK_PROFIT";
+        assert!(should_print_loop_summary(h_a, t0, false, &mut last));
+        assert!(!should_print_loop_summary(
+            h_b,
+            t0 + time::Duration::seconds(15),
+            false,
+            &mut last
+        ));
+        assert!(should_print_loop_summary(
+            h_b,
+            t0 + time::Duration::seconds(ROUTINE_AUDIT_HEARTBEAT_SECS),
+            false,
+            &mut last
+        ));
+        assert!(should_print_loop_summary(
+            h_c,
+            t0 + time::Duration::seconds(ROUTINE_AUDIT_HEARTBEAT_SECS + 15),
+            false,
+            &mut last
+        ));
+        assert!(should_print_loop_summary(
+            "CLOSED SPREAD (target_hit)",
+            t0 + time::Duration::seconds(ROUTINE_AUDIT_HEARTBEAT_SECS + 30),
+            false,
+            &mut last
+        ));
 
         drop(audit);
         let _ = std::fs::remove_file(log_path);
