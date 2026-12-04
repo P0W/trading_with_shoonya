@@ -20,6 +20,10 @@ Key optional environment variables:
 - `NIFTY_PAPER_CAPITAL_RUPEES`: virtual paper capital (default `200000`)
 - `NIFTY_LOTS`: lots per spread (default `1`)
 - `NIFTY_POLL_INTERVAL_SECONDS`: market-hours poll interval (default `15`; closed-market sleeps at least `60s`)
+- `NIFTY_REENTRY_COOLDOWN_SECS`: flat cooldown after normal/profit exit (default `300`, `0..=14400`)
+- `NIFTY_STOP_COOLDOWN_SECS`: flat cooldown after adverse stop exit (default `1200`, `0..=14400`)
+- `NIFTY_SAME_SIDE_STOP_BLOCK_SECS`: block re-entering the stopped `CE`/`PE` side after an adverse stop (default `2700`, `0..=28800`)
+- `NIFTY_MAX_ENTRIES_PER_DAY`: daily spread entry cap per IST date (default `4`, `1..=50`)
 - `NIFTY_AUDIT_DIR`: directory for state & logs (default `logs` relative to current working directory)
 
 ## CLI Usage
@@ -100,4 +104,5 @@ cat logs/nifty-spread-pilot.paper-state.json
 - `nifty-spread-pilot-<pid>-<ts>.jsonl`: structured JSONL audit trail of scans, fills, evaluations, and exits
 - `nifty-spread-pilot.paper-state.json`: atomic virtual cash, open positions, and order history (`0600`)
 - `nifty-spread-pilot.guardian.json`: persisted armed OCO/profit-lock state (`0600`)
+- `nifty-spread-pilot.cooldown.json`: persisted entry cooldown, same-side stop block, and daily entry count (`0600`)
 - `nifty-spread-pilot.lock`: single-instance process lock

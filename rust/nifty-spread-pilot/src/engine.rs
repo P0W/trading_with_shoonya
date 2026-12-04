@@ -60,6 +60,10 @@ pub struct PilotConfig {
     pub entry_slippage_pts: f64,
     pub exit_slippage_pts: f64,
     pub chain_window_pts: f64,
+    pub reentry_cooldown_secs: u64,
+    pub stop_cooldown_secs: u64,
+    pub same_side_stop_block_secs: u64,
+    pub max_entries_per_day: u32,
     pub allow_new_entry: bool,
     pub bypass_market_hours: bool,
     pub spot_token: String,
@@ -107,6 +111,10 @@ impl Default for PilotConfig {
             entry_slippage_pts: 0.50,
             exit_slippage_pts: 2.00,
             chain_window_pts: 1_000.0,
+            reentry_cooldown_secs: 300,
+            stop_cooldown_secs: 1_200,
+            same_side_stop_block_secs: 2_700,
+            max_entries_per_day: 4,
             allow_new_entry: true,
             bypass_market_hours: false,
             spot_token: "26000".to_owned(),
@@ -283,7 +291,47 @@ impl PilotConfig {
             ));
         }
 
+        let parse_u64_range =
+            |key: &str, min: u64, max: u64, default: u64| -> Result<u64, ConfigLoadError> {
+                match lookup(key)? {
+                    Some(raw) if !raw.trim().is_empty() => raw
+                        .trim()
+                        .parse::<u64>()
+                        .ok()
+                        .filter(|&v| (min..=max).contains(&v))
+                        .ok_or_else(|| {
+                            ConfigLoadError::Message(format!("{key} must be {min}..={max}."))
+                        }),
+                    _ => Ok(default),
+                }
+            };
+
         let defaults = Self::default();
+        let reentry_cooldown_secs = parse_u64_range(
+            "NIFTY_REENTRY_COOLDOWN_SECS",
+            0,
+            14_400,
+            defaults.reentry_cooldown_secs,
+        )?;
+        let stop_cooldown_secs = parse_u64_range(
+            "NIFTY_STOP_COOLDOWN_SECS",
+            0,
+            14_400,
+            defaults.stop_cooldown_secs,
+        )?;
+        let same_side_stop_block_secs = parse_u64_range(
+            "NIFTY_SAME_SIDE_STOP_BLOCK_SECS",
+            0,
+            28_800,
+            defaults.same_side_stop_block_secs,
+        )?;
+        let max_entries_per_day = parse_u64_range(
+            "NIFTY_MAX_ENTRIES_PER_DAY",
+            1,
+            50,
+            u64::from(defaults.max_entries_per_day),
+        )? as u32;
+
         Ok(Self {
             mode,
             underlying: defaults.underlying,
@@ -306,6 +354,10 @@ impl PilotConfig {
                 .unwrap_or(defaults.exit_slippage_pts),
             chain_window_pts: parse_opt_f64("NIFTY_CHAIN_WINDOW_PTS")?
                 .unwrap_or(defaults.chain_window_pts),
+            reentry_cooldown_secs,
+            stop_cooldown_secs,
+            same_side_stop_block_secs,
+            max_entries_per_day,
             allow_new_entry,
             bypass_market_hours: false,
             spot_token,
@@ -539,11 +591,99 @@ impl ArmedGuardianState {
     }
 }
 
+#[derive(Debug, Clone, Default)]
+struct EntryCooldownState {
+    trade_date_ist: String,
+    entries_today: u32,
+    cooldown_until_unix: i64,
+    ce_blocked_until_unix: i64,
+    pe_blocked_until_unix: i64,
+}
+
+impl EntryCooldownState {
+    fn reset_if_new_day(&mut self, now_ist: OffsetDateTime) {
+        let today = now_ist.date().to_string();
+        if self.trade_date_ist != today {
+            self.trade_date_ist = today;
+            self.entries_today = 0;
+        }
+    }
+
+    fn entries_for_day(&self, now_ist: OffsetDateTime) -> u32 {
+        if self.trade_date_ist == now_ist.date().to_string() {
+            self.entries_today
+        } else {
+            0
+        }
+    }
+
+    fn side_blocked_until(&self, kind: OptionKind) -> i64 {
+        match kind {
+            OptionKind::Call => self.ce_blocked_until_unix,
+            OptionKind::Put => self.pe_blocked_until_unix,
+        }
+    }
+
+    fn is_side_blocked(&self, kind: OptionKind, now_unix: i64) -> bool {
+        now_unix < self.side_blocked_until(kind)
+    }
+
+    fn block_side_until(&mut self, kind: OptionKind, until_unix: i64) {
+        match kind {
+            OptionKind::Call => {
+                self.ce_blocked_until_unix = self.ce_blocked_until_unix.max(until_unix);
+            }
+            OptionKind::Put => {
+                self.pe_blocked_until_unix = self.pe_blocked_until_unix.max(until_unix);
+            }
+        }
+    }
+
+    fn to_json(&self) -> Value {
+        json!({
+            "trade_date_ist": self.trade_date_ist,
+            "entries_today": self.entries_today,
+            "cooldown_until_unix": self.cooldown_until_unix,
+            "ce_blocked_until_unix": self.ce_blocked_until_unix,
+            "pe_blocked_until_unix": self.pe_blocked_until_unix,
+        })
+    }
+
+    fn from_json(val: &Value) -> Option<Self> {
+        let trade_date_ist = val.get("trade_date_ist")?.as_str()?.to_owned();
+        let entries_today = u32::try_from(val.get("entries_today")?.as_u64()?).ok()?;
+        let cooldown_until_unix = val.get("cooldown_until_unix")?.as_i64()?;
+        let ce_blocked_until_unix = val.get("ce_blocked_until_unix")?.as_i64()?;
+        let pe_blocked_until_unix = val.get("pe_blocked_until_unix")?.as_i64()?;
+        Some(Self {
+            trade_date_ist,
+            entries_today,
+            cooldown_until_unix,
+            ce_blocked_until_unix,
+            pe_blocked_until_unix,
+        })
+    }
+}
+
+fn is_adverse_stop_reason(reason: &str) -> bool {
+    matches!(
+        reason,
+        "max_loss_cap_breached"
+            | "short_strike_breached"
+            | "delta_danger_zone"
+            | "pre_strike_gamma_zone"
+            | "structural_invalidation_breached"
+            | "oco_damage_cap_stop_triggered"
+    )
+}
+
 pub struct PilotEngine<B> {
     broker: B,
     config: PilotConfig,
     armed_guardian: Option<ArmedGuardianState>,
     guardian_load_error: Option<String>,
+    entry_cooldown: EntryCooldownState,
+    cooldown_load_error: Option<String>,
     last_reconcile_audit: Option<(String, OffsetDateTime)>,
     last_eval_audit: Option<(String, i64, OffsetDateTime)>,
     last_market_closed_audit: Option<OffsetDateTime>,
@@ -567,7 +707,10 @@ fn should_print_loop_summary(
         || summary.starts_with("Market closed;")
         || summary.starts_with("Account flat; outside NSE entry window");
     let is_routine_hold = summary.starts_with("HOLD ");
-    let is_routine_flat = summary.starts_with("Account flat; NIFTY_ALLOW_NEW_ENTRY=false");
+    let is_routine_flat = summary.starts_with("Account flat; NIFTY_ALLOW_NEW_ENTRY=false")
+        || summary.starts_with("Account flat; entry cooldown")
+        || summary.starts_with("Account flat; daily entry cap")
+        || summary.starts_with("Account flat; same-side stop block");
 
     if !is_closed && !is_routine_hold && !is_routine_flat {
         *last_routine = None;
@@ -592,7 +735,12 @@ fn should_print_loop_summary(
     } else if is_closed {
         (summary.to_owned(), None, CLOSED_MARKET_HEARTBEAT_SECS)
     } else {
-        (summary.to_owned(), None, ROUTINE_AUDIT_HEARTBEAT_SECS)
+        // Strip dynamic "(Ns remaining)" suffix from cooldown flat messages so they don't spam every poll.
+        let flat_key = summary
+            .split_once(" (")
+            .map_or(summary, |(prefix, _)| prefix)
+            .to_owned();
+        (flat_key, None, ROUTINE_AUDIT_HEARTBEAT_SECS)
     };
 
     let emit = match last_routine {
@@ -620,11 +768,17 @@ impl<B: Broker> PilotEngine<B> {
             Ok(state) => (state, None),
             Err(error) => (None, Some(error)),
         };
+        let (entry_cooldown, cooldown_load_error) = match load_cooldown_state(&config.audit_dir) {
+            Ok(state) => (state, None),
+            Err(error) => (EntryCooldownState::default(), Some(error)),
+        };
         Self {
             broker,
             config,
             armed_guardian,
             guardian_load_error,
+            entry_cooldown,
+            cooldown_load_error,
             last_reconcile_audit: None,
             last_eval_audit: None,
             last_market_closed_audit: None,
@@ -739,6 +893,61 @@ impl<B: Broker> PilotEngine<B> {
         self.armed_guardian = next;
         persist_guardian_state(&self.config.audit_dir, self.armed_guardian.as_ref())
             .map_err(|e| format!("Fail-closed halt: cannot persist guardian state: {e}"))
+    }
+
+    fn record_entry_cooldown(&mut self, now_ist: OffsetDateTime) -> Result<(), String> {
+        self.entry_cooldown.reset_if_new_day(now_ist);
+        self.entry_cooldown.entries_today = self.entry_cooldown.entries_today.saturating_add(1);
+        persist_cooldown_state(&self.config.audit_dir, &self.entry_cooldown)
+            .map_err(|e| format!("Fail-closed halt: cannot persist entry cooldown state: {e}"))
+    }
+
+    fn record_exit_cooldown(
+        &mut self,
+        now_ist: OffsetDateTime,
+        side: OptionKind,
+        reason: &str,
+        fully_flat: bool,
+    ) -> Result<(), String> {
+        self.entry_cooldown.reset_if_new_day(now_ist);
+        let now_unix = now_ist.unix_timestamp();
+        let adverse = is_adverse_stop_reason(reason);
+        if fully_flat {
+            let cooldown_secs = if adverse {
+                self.config.stop_cooldown_secs
+            } else {
+                self.config.reentry_cooldown_secs
+            };
+            let until = now_unix.saturating_add(i64::try_from(cooldown_secs).unwrap_or(i64::MAX));
+            self.entry_cooldown.cooldown_until_unix =
+                self.entry_cooldown.cooldown_until_unix.max(until);
+        }
+        if adverse && self.config.same_side_stop_block_secs > 0 {
+            let side_until = now_unix.saturating_add(
+                i64::try_from(self.config.same_side_stop_block_secs).unwrap_or(i64::MAX),
+            );
+            self.entry_cooldown.block_side_until(side, side_until);
+        }
+        persist_cooldown_state(&self.config.audit_dir, &self.entry_cooldown)
+            .map_err(|e| format!("Fail-closed halt: cannot persist entry cooldown state: {e}"))
+    }
+
+    fn finalize_spread_exit(
+        &mut self,
+        active: &ActiveSpread,
+        closed_short_qty: u32,
+        now_ist: OffsetDateTime,
+        reason: &str,
+    ) -> Result<(), String> {
+        let fully_flat = closed_short_qty >= active.qty;
+        if fully_flat {
+            self.set_armed_guardian(None)?;
+            self.last_eval_audit = None;
+        } else if let Some(mut armed) = self.armed_guardian.take() {
+            armed.qty = active.qty.saturating_sub(closed_short_qty);
+            self.set_armed_guardian(Some(armed))?;
+        }
+        self.record_exit_cooldown(now_ist, active.short_contract.option_kind, reason, fully_flat)
     }
 
     /// Cancels an active order and polls `OrderBook` until terminal (`!is_active()`),
@@ -1101,6 +1310,11 @@ impl<B: Broker> PilotEngine<B> {
                 "Fail-closed halt: cannot load guardian state: {error}"
             ));
         }
+        if let Some(error) = &self.cooldown_load_error {
+            return Err(format!(
+                "Fail-closed halt: cannot load entry cooldown state: {error}"
+            ));
+        }
         self.broker
             .ensure_session()
             .map_err(|e| format!("Session authentication failed: {e}"))?;
@@ -1208,6 +1422,55 @@ impl<B: Broker> PilotEngine<B> {
                         "Account flat; outside NSE entry window (09:20-15:00 IST Mon-Fri)."
                             .to_owned(),
                     );
+                }
+                let entries_today = self.entry_cooldown.entries_for_day(now_ist);
+                if entries_today >= self.config.max_entries_per_day {
+                    return Ok(format!(
+                        "Account flat; daily entry cap reached ({entries_today}/{} entries today).",
+                        self.config.max_entries_per_day
+                    ));
+                }
+                let now_unix = now_ist.unix_timestamp();
+                if (self.config.reentry_cooldown_secs > 0 || self.config.stop_cooldown_secs > 0)
+                    && now_unix < self.entry_cooldown.cooldown_until_unix
+                {
+                    let rem = self.entry_cooldown.cooldown_until_unix - now_unix;
+                    return Ok(format!(
+                        "Account flat; entry cooldown active ({rem}s remaining)."
+                    ));
+                }
+                if self.config.same_side_stop_block_secs > 0 {
+                    let ce_blocked = self
+                        .entry_cooldown
+                        .is_side_blocked(OptionKind::Call, now_unix);
+                    let pe_blocked = self
+                        .entry_cooldown
+                        .is_side_blocked(OptionKind::Put, now_unix);
+                    match self.config.bias {
+                        StrategyBias::BearCall if ce_blocked => {
+                            let rem = self.entry_cooldown.ce_blocked_until_unix - now_unix;
+                            return Ok(format!(
+                                "Account flat; same-side stop block active for CE ({rem}s remaining)."
+                            ));
+                        }
+                        StrategyBias::BullPut if pe_blocked => {
+                            let rem = self.entry_cooldown.pe_blocked_until_unix - now_unix;
+                            return Ok(format!(
+                                "Account flat; same-side stop block active for PE ({rem}s remaining)."
+                            ));
+                        }
+                        StrategyBias::Auto if ce_blocked && pe_blocked => {
+                            let rem = self
+                                .entry_cooldown
+                                .ce_blocked_until_unix
+                                .min(self.entry_cooldown.pe_blocked_until_unix)
+                                - now_unix;
+                            return Ok(format!(
+                                "Account flat; same-side stop block active for CE/PE ({rem}s remaining)."
+                            ));
+                        }
+                        _ => {}
+                    }
                 }
                 self.scan_and_enter(audit, now_ist)
             }
@@ -1371,7 +1634,31 @@ impl<B: Broker> PilotEngine<B> {
             },
         )?;
 
-        let Some(best) = ranked.recommended else {
+        let now_unix = now_ist.unix_timestamp();
+        let enforce_side_block = self.config.same_side_stop_block_secs > 0;
+        let is_blocked = |kind: OptionKind| -> bool {
+            enforce_side_block && self.entry_cooldown.is_side_blocked(kind, now_unix)
+        };
+
+        let selected = ranked
+            .qualified
+            .iter()
+            .find(|c| !is_blocked(c.option_kind))
+            .cloned();
+
+        let Some(best) = selected else {
+            if let Some(ref rec) = ranked.recommended
+                && is_blocked(rec.option_kind)
+            {
+                let rem = self.entry_cooldown.side_blocked_until(rec.option_kind) - now_unix;
+                let side_str = match rec.option_kind {
+                    OptionKind::Call => "CE",
+                    OptionKind::Put => "PE",
+                };
+                return Ok(format!(
+                    "Account flat; same-side stop block active for {side_str} ({rem}s remaining)."
+                ));
+            }
             log_event(
                 audit,
                 AuditEvent::NoPositionRecommended {
@@ -1402,7 +1689,7 @@ impl<B: Broker> PilotEngine<B> {
             ));
         }
 
-        self.execute_spread_entry(&best, qty, audit)
+        self.execute_spread_entry(&best, qty, audit, now_ist)
     }
 
     fn execute_spread_entry(
@@ -1410,6 +1697,7 @@ impl<B: Broker> PilotEngine<B> {
         candidate: &CandidateSpread,
         target_qty: u32,
         audit: &mut AuditLog,
+        now_ist: OffsetDateTime,
     ) -> Result<String, String> {
         // Re-fetch fresh top-of-book quotes for the two selected legs immediately before submission.
         let fresh = self
@@ -1513,6 +1801,29 @@ impl<B: Broker> PilotEngine<B> {
             audit,
         )?;
 
+        let net_credit_paise = short_fill_paise.unwrap_or(short_limit_paise)
+            - long_fill_paise.unwrap_or(long_limit_paise);
+        let kind_str = match candidate.option_kind {
+            OptionKind::Call => "CE",
+            OptionKind::Put => "PE",
+        };
+        if confirmed_short_qty > 0 {
+            // Persist daily entry count as soon as the short leg is live on the broker so a
+            // partial/failed excess-hedge unwind cannot bypass `NIFTY_MAX_ENTRIES_PER_DAY`.
+            log_event(
+                audit,
+                AuditEvent::EntryCompleted {
+                    mode: self.config.mode,
+                    option_kind: kind_str,
+                    short_strike_paise: candidate.short_contract.strike_paise,
+                    long_strike_paise: candidate.long_contract.strike_paise,
+                    qty: confirmed_short_qty,
+                    net_credit_paise,
+                },
+            )?;
+            self.record_entry_cooldown(now_ist)?;
+        }
+
         // If short leg filled partially or 0, immediately unwind the excess long hedge!
         if confirmed_short_qty < confirmed_long_qty {
             let excess_long = confirmed_long_qty - confirmed_short_qty;
@@ -1534,24 +1845,6 @@ impl<B: Broker> PilotEngine<B> {
                 ));
             }
         }
-
-        let net_credit_paise = short_fill_paise.unwrap_or(short_limit_paise)
-            - long_fill_paise.unwrap_or(long_limit_paise);
-        let kind_str = match candidate.option_kind {
-            OptionKind::Call => "CE",
-            OptionKind::Put => "PE",
-        };
-        log_event(
-            audit,
-            AuditEvent::EntryCompleted {
-                mode: self.config.mode,
-                option_kind: kind_str,
-                short_strike_paise: candidate.short_contract.strike_paise,
-                long_strike_paise: candidate.long_contract.strike_paise,
-                qty: confirmed_short_qty,
-                net_credit_paise,
-            },
-        )?;
 
         Ok(format!(
             "ENTERED {} SPREAD ({}): -{} @ Rs {:.2} / +{} @ Rs {:.2} | qty={} | credit=Rs {:.2} pts",
@@ -1690,14 +1983,13 @@ impl<B: Broker> PilotEngine<B> {
         {
             Some((spot_paise, _)) => paise_to_rupees(spot_paise),
             None if sqoff_due => {
-                let res = self.execute_spread_exit(
+                return self.execute_spread_exit(
                     active,
                     active_ords,
                     "intraday_square_off_window",
                     audit,
-                )?;
-                self.set_armed_guardian(None)?;
-                return Ok(res);
+                    now_ist,
+                );
             }
             None => return Err("Live spot quote unavailable.".to_owned()),
         };
@@ -1705,14 +1997,13 @@ impl<B: Broker> PilotEngine<B> {
         let eval = match self.evaluate_active_spread(active, spot_rs, now_ist, false) {
             Ok(ev) => ev,
             Err(_) if sqoff_due => {
-                let res = self.execute_spread_exit(
+                return self.execute_spread_exit(
                     active,
                     active_ords,
                     "intraday_square_off_window",
                     audit,
-                )?;
-                self.set_armed_guardian(None)?;
-                return Ok(res);
+                    now_ist,
+                );
             }
             Err(e) => return Err(e),
         };
@@ -1749,12 +2040,9 @@ impl<B: Broker> PilotEngine<B> {
         self.log_eval_audit_if_due(audit, active, &eval, now_ist, close_reason.is_some())?;
 
         if let Some(reason) = close_reason {
-            // Preserve `armed_guardian` until `execute_spread_exit` succeeds so a transient
-            // exit failure never forgets a ratcheted profit-lock or scratch state!
-            let res = self.execute_spread_exit(active, active_ords, reason, audit)?;
-            self.set_armed_guardian(None)?;
-            self.last_eval_audit = None;
-            return Ok(res);
+            // Preserve `armed_guardian` until Step 1 short buyback fills so a transient
+            // pre-fill failure never forgets a ratcheted profit-lock or scratch state!
+            return self.execute_spread_exit(active, active_ords, reason, audit, now_ist);
         }
 
         // Ratchet or arm guardian state for subsequent poll cycles.
@@ -1847,6 +2135,7 @@ impl<B: Broker> PilotEngine<B> {
         active_ords: &[BrokerOrder],
         reason: &'static str,
         audit: &mut AuditLog,
+        now_ist: OffsetDateTime,
     ) -> Result<String, String> {
         for ord in active_ords {
             if ord.trading_symbol == active.short_contract.trading_symbol
@@ -1917,6 +2206,9 @@ impl<B: Broker> PilotEngine<B> {
                 },
             )?;
         }
+        // Persist guardian qty/clear and exit cooldown as soon as Step 1 short buyback is confirmed
+        // so a Step 2 hedge-unwind failure cannot bypass cooldown / same-side stop block.
+        self.finalize_spread_exit(active, closed_short_qty, now_ist, reason)?;
 
         // STEP 2: SELL LONG HEDGE SECOND — strictly <= closed_short_qty so remaining short stays covered!
         sim_fills
@@ -2193,10 +2485,7 @@ fn persist_guardian_state(
             f.sync_all()
                 .map_err(|e| format!("cannot sync {}: {e}", tmp.display()))?;
             drop(f);
-            std::fs::rename(&tmp, &path).map_err(|e| {
-                let _ = std::fs::remove_file(&tmp);
-                format!("cannot rename {} -> {}: {e}", tmp.display(), path.display())
-            })?;
+            atomic_rename_file(&tmp, &path)?;
             #[cfg(unix)]
             {
                 if let Ok(dir) = std::fs::File::open(audit_dir) {
@@ -2206,6 +2495,100 @@ fn persist_guardian_state(
             Ok(())
         }
     }
+}
+
+fn atomic_rename_file(tmp: &Path, dest: &Path) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        for attempt in 0..5_u32 {
+            match std::fs::rename(tmp, dest) {
+                Ok(()) => return Ok(()),
+                Err(e)
+                    if attempt < 4
+                        && (e.kind() == std::io::ErrorKind::PermissionDenied
+                            || matches!(e.raw_os_error(), Some(5 | 32))) =>
+                {
+                    std::thread::sleep(Duration::from_millis(10 * u64::from(attempt + 1)));
+                }
+                Err(e) => {
+                    let _ = std::fs::remove_file(tmp);
+                    return Err(format!(
+                        "cannot rename {} -> {}: {e}",
+                        tmp.display(),
+                        dest.display()
+                    ));
+                }
+            }
+        }
+        let _ = std::fs::remove_file(tmp);
+        Err(format!(
+            "cannot rename {} -> {}: exhausted retries",
+            tmp.display(),
+            dest.display()
+        ))
+    }
+    #[cfg(not(windows))]
+    std::fs::rename(tmp, dest).map_err(|e| {
+        let _ = std::fs::remove_file(tmp);
+        format!("cannot rename {} -> {}: {e}", tmp.display(), dest.display())
+    })
+}
+
+fn cooldown_state_path(audit_dir: &Path) -> PathBuf {
+    audit_dir.join("nifty-spread-pilot.cooldown.json")
+}
+
+fn load_cooldown_state(audit_dir: &Path) -> Result<EntryCooldownState, String> {
+    let path = cooldown_state_path(audit_dir);
+    let bytes = match std::fs::read(&path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(EntryCooldownState::default());
+        }
+        Err(e) => return Err(format!("unreadable {}: {e}", path.display())),
+    };
+    if bytes.len() > 8_192 {
+        return Err(format!("oversized {}", path.display()));
+    }
+    let val: Value = serde_json::from_slice(&bytes)
+        .map_err(|_| format!("corrupt JSON in {}", path.display()))?;
+    EntryCooldownState::from_json(&val)
+        .ok_or_else(|| format!("invalid schema in {}", path.display()))
+}
+
+fn persist_cooldown_state(audit_dir: &Path, state: &EntryCooldownState) -> Result<(), String> {
+    let path = cooldown_state_path(audit_dir);
+    std::fs::create_dir_all(audit_dir)
+        .map_err(|e| format!("cannot create {}: {e}", audit_dir.display()))?;
+    let tmp = audit_dir.join(format!(
+        "nifty-spread-pilot.cooldown.{}.tmp",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let mut opts = OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts
+        .open(&tmp)
+        .map_err(|e| format!("cannot open {}: {e}", tmp.display()))?;
+    serde_json::to_writer(&mut f, &state.to_json())
+        .map_err(|e| format!("cannot serialize entry cooldown state: {e}"))?;
+    f.flush()
+        .map_err(|e| format!("cannot flush {}: {e}", tmp.display()))?;
+    f.sync_all()
+        .map_err(|e| format!("cannot sync {}: {e}", tmp.display()))?;
+    drop(f);
+    atomic_rename_file(&tmp, &path)?;
+    #[cfg(unix)]
+    {
+        if let Ok(dir) = std::fs::File::open(audit_dir) {
+            let _ = dir.sync_all();
+        }
+    }
+    Ok(())
 }
 
 fn valid_credit_strikes(kind: OptionKind, short_paise: i64, long_paise: i64) -> bool {
@@ -2736,6 +3119,7 @@ mod tests {
         assert!(closed_msg.contains("CLOSED SPREAD"), "{closed_msg}");
 
         // 5. Also verify PaperBroker<ScriptedBroker> uses the exact same pipeline!
+        let _ = std::fs::remove_file(cooldown_state_path(&cfg.audit_dir));
         let paper_inner = ScriptedBroker::build_chain(25_400.0, expiry, 6.2, 0.16);
         let mut paper_engine = PilotEngine::new(
             PaperBroker::new(paper_inner),
@@ -3635,6 +4019,7 @@ mod tests {
         assert!(!guardian_state_path(&guard_dir).exists());
 
         // 3. Ambiguous timeout absent from OrderBook halts fail-closed, AND corrupt guardian JSON halts fail-closed!
+        let _ = std::fs::remove_file(cooldown_state_path(&guard_dir));
         let mut amb_broker = ScriptedBroker::build_chain(25_400.0, expiry, 6.2, 0.16);
         amb_broker.timeout_drop_first_place = true;
         let mut amb_engine = PilotEngine::new(
@@ -3963,6 +4348,7 @@ mod tests {
             "{exc_inc}"
         );
 
+        let _ = std::fs::remove_file(cooldown_state_path(&guard_dir));
         let mut bad_scan = ScriptedBroker::build_chain(25_400.0, expiry, 6.2, 0.16);
         bad_scan.spot_paise = 0;
         let mut bad_scan_engine = PilotEngine::new(bad_scan, cfg.clone());
@@ -3971,5 +4357,158 @@ mod tests {
         drop(audit);
         let _ = std::fs::remove_file(log_path);
         let _ = std::fs::remove_dir_all(guard_dir);
+    }
+
+    #[test]
+    fn entry_cooldown_same_side_block_daily_cap_and_restart_persistence() {
+        let expiry = Date::from_calendar_date(2026, Month::December, 1).unwrap();
+        let now_ist = OffsetDateTime::from_unix_timestamp(1_795_400_000)
+            .unwrap()
+            .to_offset(time::UtcOffset::from_hms(5, 30, 0).unwrap())
+            .replace_date(Date::from_calendar_date(2026, Month::November, 25).unwrap())
+            .replace_time(Time::from_hms(10, 0, 0).unwrap());
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "nifty_cooldown_test_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let mut audit = AuditLog::open(&tmp_dir.join("audit.jsonl")).unwrap();
+        let cfg = PilotConfig {
+            mode: ExecutionMode::Paper,
+            bias: StrategyBias::BearCall,
+            allow_new_entry: true,
+            bypass_market_hours: true,
+            audit_dir: tmp_dir.clone(),
+            order_poll_step: Duration::ZERO,
+            order_wait_timeout: Duration::ZERO,
+            reentry_cooldown_secs: 300,
+            stop_cooldown_secs: 1_200,
+            same_side_stop_block_secs: 2_700,
+            max_entries_per_day: 2,
+            ..PilotConfig::default()
+        };
+
+        // 1. Entry #1 (BearCall CE spread) increments entries_today and persists cooldown.json.
+        let broker = ScriptedBroker::build_chain(25_400.0, expiry, 6.2, 0.16);
+        let mut engine = PilotEngine::new(broker, cfg.clone());
+        let entered1 = engine.run_cycle(&mut audit, now_ist).unwrap();
+        assert!(entered1.contains("ENTERED CE SPREAD"), "{entered1}");
+        assert!(cooldown_state_path(&tmp_dir).exists());
+
+        // 2. Rally to 26,000 breaches short call strike -> adverse stop triggers 1200s stop cooldown + 2700s CE block.
+        let stop_time = now_ist + time::Duration::seconds(60);
+        let rally = ScriptedBroker::build_chain(26_000.0, expiry, 6.2, 0.16);
+        engine.broker_mut().spot_paise = rally.spot_paise;
+        engine.broker_mut().quotes = rally.quotes;
+        let stopped = engine.run_cycle(&mut audit, stop_time).unwrap();
+        assert!(stopped.contains("CLOSED SPREAD"), "{stopped}");
+
+        // 3. Restart engine 30s later -> still blocked by persisted stop cooldown.
+        let restarted_broker = ScriptedBroker::build_chain(25_400.0, expiry, 6.2, 0.16);
+        let mut restarted = PilotEngine::new(restarted_broker, cfg.clone());
+        let during_cd = restarted
+            .run_cycle(&mut audit, stop_time + time::Duration::seconds(30))
+            .unwrap();
+        assert!(
+            during_cd.contains("Account flat; entry cooldown active (1170s remaining)."),
+            "{during_cd}"
+        );
+
+        // 4. Advance past 1200s stop cooldown (at +1300s), still inside 2700s CE side block:
+        //    BearCall-only bias must be blocked on CE!
+        let after_stop_cd = stop_time + time::Duration::seconds(1_300);
+        let ce_blocked = restarted.run_cycle(&mut audit, after_stop_cd).unwrap();
+        assert!(
+            ce_blocked.contains("Account flat; same-side stop block active for CE (1400s remaining)."),
+            "{ce_blocked}"
+        );
+
+        // 5. With StrategyBias::Auto, the same CE block skips CE and enters a PE spread (entry #2)!
+        restarted.config.bias = StrategyBias::Auto;
+        let entered_pe = restarted.run_cycle(&mut audit, after_stop_cd).unwrap();
+        assert!(entered_pe.contains("ENTERED PE SPREAD"), "{entered_pe}");
+
+        // 5b. Whipsaw crash stops out PE too -> BOTH CE and PE remain blocked (CE block is NOT erased!).
+        let pe_stop_time = after_stop_cd + time::Duration::seconds(60);
+        let crash = ScriptedBroker::build_chain(24_800.0, expiry, 6.2, 0.16);
+        restarted.broker_mut().spot_paise = crash.spot_paise;
+        restarted.broker_mut().quotes = crash.quotes;
+        let pe_stopped = restarted.run_cycle(&mut audit, pe_stop_time).unwrap();
+        assert!(pe_stopped.contains("CLOSED SPREAD"), "{pe_stopped}");
+        // Raise max_entries_per_day temporarily to verify CE/PE dual side-block after stop cooldown ends:
+        restarted.config.max_entries_per_day = 5;
+        let both_blocked_msg = restarted
+            .run_cycle(&mut audit, pe_stop_time + time::Duration::seconds(1_250))
+            .unwrap();
+        assert!(
+            both_blocked_msg.contains("Account flat; same-side stop block active for CE/PE"),
+            "{both_blocked_msg}"
+        );
+
+        // 6. Flat account with 2/2 entries today -> daily entry cap blocks entry #3 today.
+        let flat_broker = ScriptedBroker::build_chain(25_400.0, expiry, 6.2, 0.16);
+        let mut capped = PilotEngine::new(
+            flat_broker,
+            PilotConfig {
+                bias: StrategyBias::Auto,
+                ..cfg.clone()
+            },
+        );
+        let cap_msg = capped
+            .run_cycle(&mut audit, after_stop_cd + time::Duration::seconds(3_000))
+            .unwrap();
+        assert!(
+            cap_msg.contains("Account flat; daily entry cap reached (2/2 entries today)."),
+            "{cap_msg}"
+        );
+
+        // 7. Next IST day resets daily entry count and allows a fresh entry!
+        let next_day = now_ist
+            .replace_date(Date::from_calendar_date(2026, Month::November, 26).unwrap())
+            .replace_time(Time::from_hms(10, 0, 0).unwrap());
+        let next_day_entry = capped.run_cycle(&mut audit, next_day).unwrap();
+        assert!(next_day_entry.contains("ENTERED"), "{next_day_entry}");
+
+        // 8. Corrupt cooldown JSON halts fail-closed.
+        std::fs::write(cooldown_state_path(&tmp_dir), b"{bad-json").unwrap();
+        let corrupt_broker = ScriptedBroker::build_chain(25_400.0, expiry, 6.2, 0.16);
+        let mut corrupt_engine = PilotEngine::new(corrupt_broker, cfg);
+        let corrupt_err = corrupt_engine.run_cycle(&mut audit, next_day).unwrap_err();
+        assert!(
+            corrupt_err.contains("Fail-closed halt: cannot load entry cooldown state"),
+            "{corrupt_err}"
+        );
+
+        // 9. Loop log deduplication suppresses countdown ticks for cooldown / same-side block / daily cap.
+        let mut last = None;
+        let t0 = now_ist;
+        assert!(should_print_loop_summary(
+            "Account flat; entry cooldown active (1170s remaining).",
+            t0,
+            false,
+            &mut last,
+        ));
+        assert!(!should_print_loop_summary(
+            "Account flat; entry cooldown active (1155s remaining).",
+            t0 + time::Duration::seconds(15),
+            false,
+            &mut last,
+        ));
+        assert!(should_print_loop_summary(
+            "Account flat; same-side stop block active for CE (1400s remaining).",
+            t0 + time::Duration::seconds(30),
+            false,
+            &mut last,
+        ));
+        assert!(!should_print_loop_summary(
+            "Account flat; same-side stop block active for CE (1385s remaining).",
+            t0 + time::Duration::seconds(45),
+            false,
+            &mut last,
+        ));
+
+        drop(audit);
+        let _ = std::fs::remove_dir_all(tmp_dir);
     }
 }

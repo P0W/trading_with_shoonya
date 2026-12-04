@@ -498,11 +498,14 @@ pub fn rank_candidate_spreads(
                     (liquid, backed, s_ratio)
                 };
 
+                let daily_1sigma_pts = forward * iv_s.iv / 365.0_f64.sqrt();
+                let min_core_cushion_pts = (0.65 * daily_1sigma_pts).max(150.0);
+
                 let passes_core = width_paise <= 25_000
                     && credit_to_width_pct >= 18.0
                     && net_theta_pts_day >= 1.5
-                    && cushion_pts >= 40.0
-                    && (0.16..=0.42).contains(&abs_short_delta)
+                    && cushion_pts >= min_core_cushion_pts
+                    && (0.16..=0.30).contains(&abs_short_delta)
                     && max_profit_net_rs > 0.0
                     && oi_liquid;
 
@@ -1394,6 +1397,47 @@ mod tests {
         )
         .unwrap();
         assert!(wide_indicative.evaluated_pairs > 0);
+    }
+
+    #[test]
+    fn core_income_rejects_tight_cushion_and_high_delta_spreads() {
+        let chain = synthetic_chain(25_400.0, 6.0, 0.16);
+        let outcome = rank_candidate_spreads(
+            25_400.0,
+            6.0,
+            StrategyBias::Auto,
+            1,
+            &chain,
+            FeeSchedule::shoonya_2026(),
+            true,
+        )
+        .unwrap();
+        for cand in &outcome.qualified {
+            if cand.edge_tier == EdgeTier::CoreIncome {
+                let expected_daily_1sigma = outcome.diagnostics.implied_forward_rs
+                    * (cand.short_iv_pct / 100.0)
+                    / 365.0_f64.sqrt();
+                let min_cushion = (0.65 * expected_daily_1sigma).max(150.0);
+                assert!(
+                    cand.otm_cushion_pts >= min_cushion - 1e-6,
+                    "CORE_INCOME cushion {} < min {}",
+                    cand.otm_cushion_pts,
+                    min_cushion
+                );
+                assert!(
+                    cand.short_delta.abs() <= 0.30,
+                    "CORE_INCOME |delta| {} > 0.30",
+                    cand.short_delta.abs()
+                );
+            }
+        }
+        assert!(
+            !outcome
+                .qualified
+                .iter()
+                .any(|c| c.edge_tier == EdgeTier::CoreIncome && c.otm_cushion_pts < 149.0),
+            "tight-cushion spread should not qualify for CORE_INCOME"
+        );
     }
 
     #[test]
